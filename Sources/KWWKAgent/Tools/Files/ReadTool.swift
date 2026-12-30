@@ -22,10 +22,202 @@ public struct ReadToolOptions: Sendable {
 }
 
 public struct LocalReadOperations: ReadOperations {
-    public init() {}
+    /// Text files larger than this threshold are streamed in bounded chunks
+    /// instead of loading the entire file into memory (eliminating 2x RSS
+    /// spikes on large log/data files while preserving identical output).
+    static let defaultStreamingThresholdBytes: UInt64 = 256 * 1024
+    static let streamChunkBytes = 64 * 1024
+
+    struct StreamedTextWindow: Sendable {
+        var totalLines: Int
+        var firstLineBytes: Int
+        var userLimitedLines: Int?
+        var truncation: Truncate.Result
+    }
+
+    let streamingThresholdBytes: UInt64
+
+    public init() {
+        self.streamingThresholdBytes = Self.defaultStreamingThresholdBytes
+    }
+
+    init(streamingThresholdBytes: UInt64) {
+        self.streamingThresholdBytes = streamingThresholdBytes
+    }
 
     public func readFile(_ absolutePath: String) async throws -> Data {
         try Data(contentsOf: URL(fileURLWithPath: absolutePath))
+    }
+
+    func streamTextWindowIfLarge(
+        _ absolutePath: String,
+        offset: Int?,
+        limit: Int?,
+        maxLines: Int,
+        maxBytes: Int,
+        defaultLimit: Int
+    ) throws -> StreamedTextWindow? {
+        let resolvedPath = URL(fileURLWithPath: absolutePath).resolvingSymlinksInPath().path
+        let attrs = try FileManager.default.attributesOfItem(atPath: resolvedPath)
+        guard let fileSize = (attrs[.size] as? NSNumber)?.uint64Value,
+              fileSize > streamingThresholdBytes else {
+            return nil
+        }
+        return try Self.streamTextWindow(
+            absolutePath: absolutePath,
+            offset: offset,
+            limit: limit,
+            maxLines: maxLines,
+            maxBytes: maxBytes,
+            defaultLimit: defaultLimit
+        )
+    }
+
+    static func streamTextWindow(
+        absolutePath: String,
+        offset: Int?,
+        limit: Int?,
+        maxLines: Int,
+        maxBytes: Int,
+        defaultLimit: Int
+    ) throws -> StreamedTextWindow {
+        let handle = try FileHandle(forReadingFrom: URL(fileURLWithPath: absolutePath))
+        defer { try? handle.close() }
+
+        let startLine = (offset.map { $0 > 0 ? $0 - 1 : 0 }) ?? 0
+        let userLimit = limit.map { max(0, $0) }
+        var accumulator = Truncate.HeadAccumulator(
+            maxLines: limit == nil ? defaultLimit : maxLines,
+            maxBytes: maxBytes
+        )
+
+        var totalLines = 1
+        var currentLine = 0
+        var selectedLinesCount = 0
+        var currentLineBytes = 0
+        var currentLineBuffer = Data()
+        var currentLineBudget: Int?
+
+        func inWindow(_ lineIdx: Int) -> Bool {
+            lineIdx >= startLine && (userLimit == nil || (lineIdx - startLine) < userLimit!)
+        }
+
+        func beginLine(_ lineIdx: Int) {
+            currentLineBytes = 0
+            currentLineBuffer.removeAll(keepingCapacity: true)
+            currentLineBudget = inWindow(lineIdx) ? accumulator.nextLineByteBudget : nil
+        }
+
+        func finishLine(_ lineIdx: Int) {
+            guard inWindow(lineIdx) else { return }
+            selectedLinesCount += 1
+            accumulator.append(byteCount: currentLineBytes) {
+                String(decoding: currentLineBuffer, as: UTF8.self)
+            }
+        }
+
+        beginLine(0)
+
+        var pendingUTF8: [UInt8] = []
+        while true {
+            let chunk = try handle.read(upToCount: streamChunkBytes) ?? Data()
+            if chunk.isEmpty { break }
+
+            try validateUTF8Chunk(chunk, pendingUTF8: &pendingUTF8)
+
+            // Scan lines on raw 0x0A byte boundaries (0x0A never appears inside
+            // a multi-byte UTF-8 sequence).
+            var pos = chunk.startIndex
+            while pos < chunk.endIndex {
+                let newline = chunk[pos..<chunk.endIndex].firstIndex(of: 0x0A)
+                let segEnd = newline ?? chunk.endIndex
+                if inWindow(currentLine) {
+                    let segLen = segEnd - pos
+                    currentLineBytes += segLen
+                    if let budget = currentLineBudget {
+                        if currentLineBuffer.count + segLen <= budget {
+                            currentLineBuffer.append(chunk[pos..<segEnd])
+                        } else {
+                            currentLineBudget = nil
+                            currentLineBuffer.removeAll(keepingCapacity: false)
+                        }
+                    }
+                }
+                if let nl = newline {
+                    finishLine(currentLine)
+                    currentLine += 1
+                    totalLines += 1
+                    beginLine(currentLine)
+                    pos = chunk.index(after: nl)
+                } else {
+                    pos = chunk.endIndex
+                }
+            }
+        }
+
+        if !pendingUTF8.isEmpty {
+            throw CodingToolError.invalidArgument("read: file is not valid UTF-8")
+        }
+        finishLine(currentLine)
+
+        if startLine >= totalLines {
+            throw CodingToolError.offsetOutOfRange(offset: offset ?? 0, totalLines: totalLines)
+        }
+
+        let truncation = accumulator.finish()
+        return StreamedTextWindow(
+            totalLines: totalLines,
+            firstLineBytes: accumulator.firstLineBytes,
+            userLimitedLines: limit == nil ? nil : selectedLinesCount,
+            truncation: truncation
+        )
+    }
+
+    private static func validateUTF8Chunk(_ chunk: Data, pendingUTF8: inout [UInt8]) throws {
+        let combined: Data
+        if pendingUTF8.isEmpty {
+            combined = chunk
+        } else {
+            var merged = Data(capacity: pendingUTF8.count + chunk.count)
+            merged.append(contentsOf: pendingUTF8)
+            merged.append(chunk)
+            pendingUTF8.removeAll(keepingCapacity: true)
+            combined = merged
+        }
+        let trailingIncomplete = trailingIncompleteUTF8Count(in: combined)
+        if trailingIncomplete > 0 {
+            let splitIdx = combined.index(combined.endIndex, offsetBy: -trailingIncomplete)
+            pendingUTF8.append(contentsOf: combined[splitIdx...])
+            if splitIdx > combined.startIndex,
+               String(data: combined[combined.startIndex..<splitIdx], encoding: .utf8) == nil {
+                throw CodingToolError.invalidArgument("read: file is not valid UTF-8")
+            }
+        } else if String(data: combined, encoding: .utf8) == nil {
+            throw CodingToolError.invalidArgument("read: file is not valid UTF-8")
+        }
+    }
+
+    /// Returns the number of trailing bytes (`0...3`) in `data` that form the
+    /// prefix of a valid multi-byte UTF-8 sequence split at the chunk boundary.
+    private static func trailingIncompleteUTF8Count(in data: Data) -> Int {
+        guard !data.isEmpty else { return 0 }
+        return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> Int in
+            let count = bytes.count
+            let last = bytes[count - 1]
+            if last < 0x80 { return 0 }
+            let maxBack = min(3, count)
+            for back in 1...maxBack {
+                let b = bytes[count - back]
+                if b & 0xC0 == 0x80 { continue } // continuation byte
+                let expected: Int
+                if b >= 0xC2 && b <= 0xDF { expected = 2 }
+                else if b >= 0xE0 && b <= 0xEF { expected = 3 }
+                else if b >= 0xF0 && b <= 0xF4 { expected = 4 }
+                else { return 0 } // invalid lead byte — let UTF-8 check reject it
+                return back < expected ? back : 0
+            }
+            return 0
+        }
     }
 
     public func access(_ absolutePath: String) async throws {
@@ -144,34 +336,56 @@ public func createReadTool(
             }
 
             // Text path.
-            let buffer = try await ops.readFile(absolutePath)
-            guard let text = String(data: buffer, encoding: .utf8) else {
-                throw CodingToolError.invalidArgument("read: file is not valid UTF-8")
-            }
-            // Total line count via a single newline pass — cheap and
-            // allocation-free, unlike materializing every line as a String.
-            let totalLines = text.utf8.reduce(1) { $0 + ($1 == 0x0A ? 1 : 0) }
             let startLine = (offset.map { $0 > 0 ? $0 - 1 : 0 }) ?? 0
             let startDisplay = startLine + 1
-            if startLine >= totalLines {
-                throw CodingToolError.offsetOutOfRange(offset: offset ?? 0, totalLines: totalLines)
+
+            let totalLines: Int
+            let trunc: Truncate.Result
+            let firstWindowLineBytes: Int
+            let userLimitedLines: Int?
+
+            if let localOps = ops as? LocalReadOperations,
+               let streamed = try localOps.streamTextWindowIfLarge(
+                   absolutePath,
+                   offset: offset,
+                   limit: limit,
+                   maxLines: maxLines,
+                   maxBytes: maxBytes,
+                   defaultLimit: defaultLimit
+               ) {
+                totalLines = streamed.totalLines
+                trunc = streamed.truncation
+                firstWindowLineBytes = streamed.firstLineBytes
+                userLimitedLines = streamed.userLimitedLines
+            } else {
+                let buffer = try await ops.readFile(absolutePath)
+                guard let text = String(data: buffer, encoding: .utf8) else {
+                    throw CodingToolError.invalidArgument("read: file is not valid UTF-8")
+                }
+                // Total line count via a single newline pass — cheap and
+                // allocation-free, unlike materializing every line as a String.
+                totalLines = text.utf8.reduce(1) { $0 + ($1 == 0x0A ? 1 : 0) }
+                if startLine >= totalLines {
+                    throw CodingToolError.offsetOutOfRange(offset: offset ?? 0, totalLines: totalLines)
+                }
+
+                // A negative limit selects nothing; a huge one stops at EOF.
+                let window = readLineWindow(text, startLine: startLine, limit: limit.map { max(0, $0) })
+                let selectedContent = window.content
+                userLimitedLines = limit == nil ? nil : window.lines
+
+                trunc = Truncate.truncateHead(
+                    selectedContent,
+                    maxLines: limit == nil ? defaultLimit : maxLines,
+                    maxBytes: maxBytes
+                )
+                firstWindowLineBytes = selectedContent.utf8.prefix { $0 != 0x0A }.count
             }
 
-            // A negative limit selects nothing; a huge one stops at EOF.
-            let window = readLineWindow(text, startLine: startLine, limit: limit.map { max(0, $0) })
-            let selectedContent = window.content
-            let userLimitedLines: Int? = limit == nil ? nil : window.lines
-
-            let trunc = Truncate.truncateHead(
-                selectedContent,
-                maxLines: limit == nil ? defaultLimit : maxLines,
-                maxBytes: maxBytes
-            )
             var outputText: String
             var returnDetails: JSONValue?
 
             if trunc.firstLineExceedsLimit {
-                let firstWindowLineBytes = selectedContent.utf8.prefix { $0 != 0x0A }.count
                 let firstLineSize = Truncate.formatSize(firstWindowLineBytes)
                 outputText = "[Line \(startDisplay) is \(firstLineSize), exceeds \(Truncate.formatSize(maxBytes)) limit.]"
                 returnDetails = encodeTruncation(trunc)
