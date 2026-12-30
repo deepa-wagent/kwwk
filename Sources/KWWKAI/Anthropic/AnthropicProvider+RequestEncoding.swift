@@ -213,6 +213,7 @@ extension AnthropicProvider {
         let allowEmptySig = model.compat?.allowEmptySignature == true
         var messages: [[String: Any]] = []
         var sentSignatures = Set<String>()
+        var lastWasNativeCompaction = false
         // Tool changes are held back and emitted directly before the next
         // assistant turn (or at the end): a system message between a
         // `tool_use` and its `tool_result` is rejected.
@@ -225,14 +226,28 @@ extension AnthropicProvider {
                 pendingToolChanges.append(encoded)
                 continue
             }
+            let isNativeCompaction = message.isReplayableNativeCompaction(for: model)
             guard let encoded = Self.encodeMessage(
                 message,
+                model: model,
                 allowEmptySignature: allowEmptySig,
                 fallbackEnabled: fallbackEnabled,
                 refusedSignatures: refusedSignatures,
                 sentSignatures: &sentSignatures
             ) else { continue }
             if encoded["role"] as? String == "assistant" {
+                if lastWasNativeCompaction,
+                   let last = messages.last, last["role"] as? String == "assistant" {
+                    // Mid-turn native compaction replays as an assistant turn;
+                    // when the retained tail begins with an assistant turn,
+                    // insert the continuation user turn so roles strictly
+                    // alternate and the following assistant turn keeps its
+                    // thinking block at index 0.
+                    messages.append([
+                        "role": "user",
+                        "content": [["type": "text", "text": continueAfterCompaction]],
+                    ])
+                }
                 messages.append(contentsOf: pendingToolChanges)
                 pendingToolChanges = []
             }
@@ -248,11 +263,13 @@ extension AnthropicProvider {
                let previous = last["content"] as? [[String: Any]],
                let next = encoded["content"] as? [[String: Any]] {
                 messages[messages.count - 1]["content"] = previous + next
+                lastWasNativeCompaction = false
                 continue
             }
             messages.append(encoded)
+            lastWasNativeCompaction = isNativeCompaction
         }
-        if endsWithNativeCompaction(context.messages),
+        if endsWithNativeCompaction(context.messages, model: model),
            messages.last?["role"] as? String == "assistant" {
             // A compaction that summarized the whole transcript leaves only
             // the replayed compaction block, which is an assistant turn.
@@ -261,10 +278,7 @@ extension AnthropicProvider {
             messages.append(["role": "user", "content": [["type": "text", "text": continueAfterCompaction]]])
         }
         messages.append(contentsOf: pendingToolChanges)
-        if context.messages.contains(where: {
-            if case .user(let user) = $0 { return user.nativeCompaction?.api == "anthropic-messages" }
-            return false
-        }) {
+        if context.messages.contains(where: { $0.isReplayableNativeCompaction(for: model) }) {
             // Replaying a compaction block requires the strategy to remain
             // present, but only the agent decides when to compact again.
             root["context_management"] = ["edits": [[
@@ -291,11 +305,14 @@ extension AnthropicProvider {
     /// compaction, which is encoded as an assistant turn. System messages
     /// only carry tool changes and never end a conversation.
     static func endsWithNativeCompaction(_ messages: [Message], model: Model? = nil) -> Bool {
-        let last = messages.last { if case .system = $0 { return false }; return true }
-        guard case .user(let user)? = last,
-              let native = user.nativeCompaction,
-              native.api == "anthropic-messages" else { return false }
-        return model.map { native.canReplay(with: $0) } ?? true
+        guard let last = messages.last(where: { if case .system = $0 { return false }; return true }) else {
+            return false
+        }
+        if let model {
+            return last.isReplayableNativeCompaction(for: model)
+        }
+        guard case .user(let user) = last, let native = user.nativeCompaction else { return false }
+        return native.isAnthropicAPI
     }
 
     /// Whether the last conversational message will be encoded as an assistant
@@ -496,6 +513,7 @@ extension AnthropicProvider {
 
     private static func encodeMessage(
         _ message: Message,
+        model: Model,
         allowEmptySignature: Bool,
         fallbackEnabled: Bool,
         refusedSignatures: Set<String>,
@@ -507,7 +525,7 @@ extension AnthropicProvider {
             // changes; otherwise the top-level list holds every tool.
             return nil
         case .user(let u):
-            if let native = u.nativeCompaction, native.api == "anthropic-messages" {
+            if let native = u.nativeCompaction, native.canReplay(with: model) {
                 var blocks = native.items.compactMap { anyFromJSONValue($0) as? [String: Any] }
                 // The host recap also carries current background-task/fact
                 // ledgers, which are not part of the provider's summary. Strip

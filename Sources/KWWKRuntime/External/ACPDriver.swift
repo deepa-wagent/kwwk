@@ -222,7 +222,7 @@ public final class ACPRuntimeSession: RuntimeSession {
         var turnSequence: UInt64 = 0
         var inFlightTurnId: UInt64?
         var cancelledTurnId: UInt64?
-        var activeToolCallIDs: Set<String> = []
+        var activeToolCallStartDates: [String: Date] = [:]
         var completedToolCallIDs: Set<String> = []
         var turnHadToolCalls = false
         var stopHookEnabled = false
@@ -439,24 +439,29 @@ public final class ACPRuntimeSession: RuntimeSession {
             let sessionInfo: ACPSessionInfo
             var resumedExistingSession = false
             if preferResume {
+                let canTryResume = !initInfo.hasDeclaredSessionCapabilities || initInfo.supportsResumeSession
+                let canTryLoad = !initInfo.hasDeclaredSessionCapabilities || initInfo.supportsLoadSession
+
                 // Prefer `session/resume` over `session/load` so the agent resumes
                 // without replaying full historical `session/update` notifications.
                 // Only fall back on non-auth protocol errors so auth failures and
                 // connect timeouts fail fast instead of burning multiple timeouts.
                 var resolved: ACPSessionInfo?
-                do {
-                    resolved = try await client.resumeSession(
-                        sessionId: existingId,
-                        cwd: sessionConfig.cwd,
-                        mcpServers: mcpServers,
-                        meta: meta,
-                        timeoutMs: connectTimeoutMs
-                    )
-                    resumedExistingSession = true
-                } catch RuntimeError.protocolError {
-                    // Fall through to `session/load`.
+                if canTryResume {
+                    do {
+                        resolved = try await client.resumeSession(
+                            sessionId: existingId,
+                            cwd: sessionConfig.cwd,
+                            mcpServers: mcpServers,
+                            meta: meta,
+                            timeoutMs: connectTimeoutMs
+                        )
+                        resumedExistingSession = true
+                    } catch RuntimeError.protocolError {
+                        // Fall through to `session/load`.
+                    }
                 }
-                if resolved == nil {
+                if resolved == nil, canTryLoad {
                     do {
                         resolved = try await client.loadSession(
                             sessionId: existingId,
@@ -737,7 +742,7 @@ public final class ACPRuntimeSession: RuntimeSession {
         // background work is cancelled, not stalled.
         state.withLockedValue { $0.client }?.touchActivity()
         let (client, sessionId) = state.withLockedValue { state -> (ACPClient?, String) in
-            state.activeToolCallIDs.removeAll()
+            state.activeToolCallStartDates.removeAll()
             state.completedToolCallIDs.removeAll()
             if state.stopHookEnabled {
                 state.stopHookIdle = true
@@ -761,7 +766,7 @@ public final class ACPRuntimeSession: RuntimeSession {
             state.activePromptClient = nil
             state.inFlightTurnId = nil
             state.cancelledTurnId = nil
-            state.activeToolCallIDs.removeAll()
+            state.activeToolCallStartDates.removeAll()
             state.completedToolCallIDs.removeAll()
             if state.stopHookEnabled {
                 state.stopHookIdle = true
@@ -794,7 +799,7 @@ public final class ACPRuntimeSession: RuntimeSession {
         let graceSeconds = stopHookGraceSeconds
         let busyTimeoutSeconds = stopHookBusyTimeoutSeconds
         return state.withLockedValue { state in
-            let activeToolCount = state.activeToolCallIDs.count
+            let activeToolCount = state.activeToolCallStartDates.count
             let sessionQuiet = !state.activeLoop
                 && !state.promptInFlight
                 && activeToolCount == 0
@@ -902,7 +907,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                 state.promptInFlight = false
                 state.activePromptClient = nil
                 state.inFlightTurnId = nil
-                state.activeToolCallIDs.removeAll()
+                state.activeToolCallStartDates.removeAll()
                 state.completedToolCallIDs.removeAll()
                 let items = state.concurrentPrompts
                 state.concurrentPrompts.removeAll()
@@ -956,7 +961,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                         if state.client === deadClient {
                             state.client = nil
                         }
-                        state.activeToolCallIDs.removeAll()
+                        state.activeToolCallStartDates.removeAll()
                         state.completedToolCallIDs.removeAll()
                         return t
                     }
@@ -979,7 +984,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                 state.inFlightTurnId = tid
                 state.promptInFlight = true
                 state.activePromptClient = client
-                state.activeToolCallIDs.removeAll()
+                state.activeToolCallStartDates.removeAll()
                 state.completedToolCallIDs.removeAll()
                 state.turnHadToolCalls = false
                 state.accumulatedAssistantText = ""
@@ -999,14 +1004,40 @@ public final class ACPRuntimeSession: RuntimeSession {
             let turnGate = NIOLockedValueBox<(completed: Bool, stalledAfterMs: Int?)>((false, nil))
             let watchdog = Task { [weak self] in
                 let pollNs: UInt64 = min(50_000_000, UInt64(max(10, stallTimeoutMs / 4)) * 1_000_000)
+                var mcpWaitStartedAt: Date?
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: pollNs)
                     if Task.isCancelled { break }
                     guard let self else { break }
                     if turnGate.withLockedValue({ $0.completed }) { break }
-                    let hasActiveACP = self.state.withLockedValue { !$0.activeToolCallIDs.isEmpty }
+                    let (hasActiveACP, oldestACPStart) = self.state.withLockedValue { state -> (Bool, Date?) in
+                        (!state.activeToolCallStartDates.isEmpty, state.activeToolCallStartDates.values.min())
+                    }
                     let hasActiveMCP = self.loopbackServer.activeToolCallCount > 0
+                    if hasActiveMCP {
+                        if mcpWaitStartedAt == nil { mcpWaitStartedAt = Date() }
+                    } else {
+                        mcpWaitStartedAt = nil
+                    }
                     if hasActiveACP || hasActiveMCP {
+                        let oldestStart = [oldestACPStart, mcpWaitStartedAt].compactMap { $0 }.min() ?? Date()
+                        // Bound how long a stuck active tool call can suppress
+                        // stall detection so a hung tool never wedges the turn
+                        // indefinitely, while tracking per-tool start times so
+                        // back-to-back fast tools do not falsely accumulate.
+                        let toolLimitMs = max(stallTimeoutMs, self.backgroundStallTimeoutMs)
+                        if Date().timeIntervalSince(oldestStart) >= Double(toolLimitMs) / 1000.0 {
+                            let shouldClose = turnGate.withLockedValue { gate -> Bool in
+                                guard !gate.completed else { return false }
+                                gate.completed = true
+                                gate.stalledAfterMs = toolLimitMs
+                                return true
+                            }
+                            if shouldClose {
+                                await client.close(graceMs: 300)
+                            }
+                            break
+                        }
                         client.touchActivity()
                         continue
                     }
@@ -1054,7 +1085,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                     if state.inFlightTurnId == activeTurnId {
                         state.inFlightTurnId = nil
                     }
-                    state.activeToolCallIDs.removeAll()
+                    state.activeToolCallStartDates.removeAll()
                     state.completedToolCallIDs.removeAll()
                     state.lastTurnEndedAt = Date()
                     let items = state.concurrentPrompts
@@ -1167,7 +1198,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                             state.client = nil
                         }
                         state.activePromptClient = nil
-                        state.activeToolCallIDs.removeAll()
+                        state.activeToolCallStartDates.removeAll()
                         state.completedToolCallIDs.removeAll()
                         let concurrent = state.concurrentPrompts
                         state.concurrentPrompts.removeAll()
@@ -1320,7 +1351,9 @@ public final class ACPRuntimeSession: RuntimeSession {
                 if !id.isEmpty,
                    !id.hasPrefix(ACPClient.syntheticToolCallIDPrefix),
                    !state.completedToolCallIDs.contains(id) {
-                    state.activeToolCallIDs.insert(id)
+                    if state.activeToolCallStartDates[id] == nil {
+                        state.activeToolCallStartDates[id] = Date()
+                    }
                 }
             }
             eventHub.enqueue(.toolCallStart(id: id, name: name, arguments: args))
@@ -1330,7 +1363,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                 state.turnHadToolCalls = true
                 if !id.isEmpty,
                    !id.hasPrefix(ACPClient.syntheticToolCallIDPrefix) {
-                    state.activeToolCallIDs.remove(id)
+                    state.activeToolCallStartDates.removeValue(forKey: id)
                     state.completedToolCallIDs.insert(id)
                 }
             }

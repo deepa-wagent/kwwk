@@ -668,7 +668,10 @@ public actor AgyAuthManager {
             managedPaths: managedPaths
         )
         var args = ["-p", "/usage", "--output-format", "json"]
-        var env: [String: String] = [:]
+        var env: [String: String] = AgyDriver.resolveHeadlessAuthEnvironment(
+            allowInteractiveBrowserAuth: false,
+            sessionEnvironment: [:]
+        )
         if let dir = effective.appDataDir, !dir.isEmpty {
             args.append(contentsOf: ["--app-data-dir", dir])
             env["AGY_APP_DATA_DIR"] = dir
@@ -710,7 +713,9 @@ public actor AgyAuthManager {
         guard let exitStatus else {
             await supervisor.terminate(graceMs: 500)
             collectorTask.cancel()
-            throw RuntimeError.timeout("agy -p /usage timed out after \(timeoutMs)ms")
+            let errDetail = ACPRuntimeSession.formatStderrTail(supervisor.stderrTail)
+                .map { " (stderr: \($0))" } ?? ""
+            throw RuntimeError.timeout("agy -p /usage timed out after \(timeoutMs)ms\(errDetail)")
         }
         await collectorTask.value
 
@@ -718,7 +723,9 @@ public actor AgyAuthManager {
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard exitStatus.code == 0 && !exitStatus.signaled else {
-            let detail = supervisor.stderrTail.isEmpty ? rawOutput : supervisor.stderrTail
+            let detail = ACPRuntimeSession.formatStderrTail(supervisor.stderrTail)
+                ?? ACPRuntimeSession.formatStderrTail(rawOutput)
+                ?? rawOutput
             throw RuntimeError.processFailed("agy usage exited \(exitStatus.code): \(detail)")
         }
 
@@ -754,7 +761,10 @@ public actor AgyAuthManager {
             configuredGeminiDir: geminiDir,
             managedPaths: managedPaths
         )
-        var env: [String: String] = [:]
+        var env: [String: String] = AgyDriver.resolveHeadlessAuthEnvironment(
+            allowInteractiveBrowserAuth: false,
+            sessionEnvironment: [:]
+        )
         if let dir = effective.appDataDir, !dir.isEmpty {
             env["AGY_APP_DATA_DIR"] = dir
         }

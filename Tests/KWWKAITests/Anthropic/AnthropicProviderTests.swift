@@ -1100,4 +1100,251 @@ struct AnthropicProviderTests {
         #expect(orClient.lastRequest?.headers["x-session-id"] == "sess-or")
         #expect(orClient.lastRequest?.headers["x-session-affinity"] == nil)
     }
+
+    @Test("retries without context-1m-2025-08-07 on 401/400 long-context refusal and remembers refusal")
+    func retriesWithoutLongContextBetaOnRefusal() async throws {
+        final class SeqClient: HTTPClient, @unchecked Sendable {
+            private let lock = NSLock()
+            var responses: [(status: Int, body: String)]
+            var headersSeen: [[String: String]] = []
+
+            init(_ responses: [(status: Int, body: String)]) {
+                self.responses = responses
+            }
+
+            func stream(
+                url: URL,
+                method: String,
+                headers: [String: String],
+                body: Data?,
+                cancellation: CancellationHandle?
+            ) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+                let next = lock.withLock { () -> (status: Int, body: String) in
+                    headersSeen.append(headers)
+                    return responses.isEmpty ? (200, "") : responses.removeFirst()
+                }
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: next.status,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["content-type": "text/event-stream"]
+                )!
+                let data = Data(next.body.utf8)
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    cont.yield(data)
+                    cont.finish()
+                }
+                return (resp, stream)
+            }
+        }
+
+        let okSSE = """
+        event: message_start
+        data: {"type":"message_start","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":0}}}
+
+        event: content_block_start
+        data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+        event: content_block_delta
+        data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}
+
+        event: content_block_stop
+        data: {"type":"content_block_stop","index":0}
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}
+
+        event: message_stop
+        data: {"type":"message_stop"}
+
+        """
+        let client = SeqClient([
+            (401, #"{"type":"error","error":{"type":"authentication_error","message":"Extra usage is required for long context requests."}}"#),
+            (200, okSSE),
+            (200, okSSE),
+            (200, okSSE),
+            (200, okSSE),
+        ])
+        let provider = AnthropicProvider(
+            client: client,
+            defaultAPIKey: "tok",
+            extraHeaders: ["anthropic-beta": "oauth-2025-04-20,context-1m-2025-08-07"]
+        )
+        let first = await provider.stream(
+            model: Self.sampleModel,
+            context: Context(messages: [.user(UserMessage(text: "hi"))]),
+            options: nil
+        ).result()
+        #expect(first.stopReason == .stop)
+        #expect(client.headersSeen.count == 2)
+        #expect(client.headersSeen[0]["anthropic-beta"]?.contains("context-1m-2025-08-07") == true)
+        #expect(client.headersSeen[1]["anthropic-beta"]?.contains("context-1m-2025-08-07") == false)
+        #expect(client.headersSeen[1]["anthropic-beta"]?.contains("oauth-2025-04-20") == true)
+
+        // Subsequent turn omits context-1m upfront without paying another 401.
+        let second = await provider.stream(
+            model: Self.sampleModel,
+            context: Context(messages: [.user(UserMessage(text: "again"))]),
+            options: nil
+        ).result()
+        #expect(second.stopReason == .stop)
+        #expect(client.headersSeen.count == 3)
+        #expect(client.headersSeen[2]["anthropic-beta"]?.contains("context-1m-2025-08-07") == false)
+
+        // A different account (different credential) or different model on the
+        // SAME shared AnthropicProvider singleton must NOT be poisoned by Account A / Model A's refusal.
+        let accountB = await provider.stream(
+            model: Self.sampleModel,
+            context: Context(messages: [.user(UserMessage(text: "account-b"))]),
+            options: StreamOptions(apiKey: "tok-account-b")
+        ).result()
+        #expect(accountB.stopReason == .stop)
+        #expect(client.headersSeen.count == 4)
+        #expect(client.headersSeen[3]["anthropic-beta"]?.contains("context-1m-2025-08-07") == true)
+
+        var modelB = Self.sampleModel
+        modelB.id = "claude-opus-4-6"
+        let modelBResult = await provider.stream(
+            model: modelB,
+            context: Context(messages: [.user(UserMessage(text: "model-b"))]),
+            options: nil
+        ).result()
+        #expect(modelBResult.stopReason == .stop)
+        #expect(client.headersSeen.count == 5)
+        #expect(client.headersSeen[4]["anthropic-beta"]?.contains("context-1m-2025-08-07") == true)
+    }
+
+    @Test("suffixed anthropic-messages-* model on default AnthropicProvider emits compact-2026-01-12 beta header alongside context_management")
+    func suffixedAnthropicModelSendsCompactBetaHeaderWithContextManagement() async throws {
+        var compat = ModelCompat()
+        compat.supportsServerCompaction = true
+        let suffixedModel = Model(
+            id: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            api: "anthropic-messages-gateway",
+            provider: "custom-anthropic",
+            baseURL: "https://api.anthropic.com",
+            compat: compat
+        )
+        var recap = UserMessage(text: "summary text", source: .compaction)
+        recap.nativeCompaction = NativeCompactionPayload(
+            model: suffixedModel,
+            items: [["type": "compaction", "content": "summary text", "encrypted_content": "sealed"]]
+        )
+        let okSSE = """
+        event: message_start
+        data: {"type":"message_start","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":0}}}
+
+        event: message_delta
+        data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+
+        event: message_stop
+        data: {"type":"message_stop"}
+
+        """
+        let client = StubSSEClient(body: okSSE)
+        // Default AnthropicProvider() has self.api == "anthropic-messages",
+        // while model.api is "anthropic-messages-gateway".
+        let provider = AnthropicProvider(client: client, defaultAPIKey: "tok")
+        _ = await provider.stream(
+            model: suffixedModel,
+            context: Context(messages: [.user(recap), .user(UserMessage(text: "next"))]),
+            options: nil
+        ).result()
+
+        let request = try #require(client.lastRequest)
+        #expect(request.headers["anthropic-beta"]?.contains("compact-2026-01-12") == true)
+        let body = String(decoding: try #require(request.body), as: UTF8.self)
+        #expect(body.contains("context_management"))
+        #expect(body.contains("compact_20260112"))
+    }
+
+    @Test("compact forwards refusedSignatures and retries once on invalid thinking signature")
+    func compactForwardsAndRetriesRefusedSignatures() async throws {
+        final class CompactSeqClient: HTTPClient, @unchecked Sendable {
+            private let lock = NSLock()
+            var responses: [(status: Int, body: String)]
+            var bodiesSeen: [Data] = []
+            var headersSeen: [[String: String]] = []
+
+            init(_ responses: [(status: Int, body: String)]) {
+                self.responses = responses
+            }
+
+            func stream(
+                url: URL,
+                method: String,
+                headers: [String: String],
+                body: Data?,
+                cancellation: CancellationHandle?
+            ) async throws -> (HTTPURLResponse, AsyncThrowingStream<Data, Error>) {
+                let next = lock.withLock { () -> (status: Int, body: String) in
+                    if let body { bodiesSeen.append(body) }
+                    headersSeen.append(headers)
+                    return responses.isEmpty ? (200, "{}") : responses.removeFirst()
+                }
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: next.status,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["content-type": "application/json"]
+                )!
+                let data = Data(next.body.utf8)
+                let stream = AsyncThrowingStream<Data, Error> { cont in
+                    cont.yield(data)
+                    cont.finish()
+                }
+                return (resp, stream)
+            }
+        }
+
+        var adaptiveCompat = ModelCompat()
+        adaptiveCompat.forceAdaptiveThinking = true
+        let claude = Model(
+            id: "claude-sonnet-4-6",
+            name: "Claude Sonnet 4.6",
+            api: "anthropic-messages",
+            provider: "anthropic",
+            baseURL: "https://api.anthropic.com",
+            compat: adaptiveCompat
+        )
+        let client = CompactSeqClient([
+            (400, #"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid signature in thinking block"}}"#),
+            (401, #"{"type":"error","error":{"type":"authentication_error","message":"Extra usage is required for long context requests."}}"#),
+            (200, #"{"stop_reason":"compaction","content":[{"type":"compaction","content":"Compacted cleanly"}]}"#),
+        ])
+        let provider = AnthropicProvider(
+            client: client,
+            defaultAPIKey: "tok",
+            extraHeaders: ["Anthropic-Beta": "oauth-2025-04-20,context-1m-2025-08-07"]
+        )
+        let messages: [Message] = [
+            .user(UserMessage(text: "work")),
+            .assistant(AssistantMessage(
+                content: [
+                    .thinking(ThinkingContent(thinking: "secret", thinkingSignature: "bad-sig-123")),
+                    .text(TextContent(text: "done")),
+                ],
+                api: claude.api,
+                provider: claude.provider,
+                model: claude.id
+            )),
+            .user(UserMessage(text: "more")),
+        ]
+        let result = try #require(try await provider.compact(
+            model: claude,
+            context: Context(messages: messages),
+            instructions: "summarize",
+            options: nil
+        ))
+        #expect(result.summary == "Compacted cleanly")
+        #expect(client.bodiesSeen.count == 3)
+        #expect(String(decoding: client.bodiesSeen[0], as: UTF8.self).contains("bad-sig-123"))
+        #expect(!String(decoding: client.bodiesSeen[1], as: UTF8.self).contains("bad-sig-123"))
+        // Mixed-case `Anthropic-Beta` is merged case-insensitively with `compact-2026-01-12`
+        // without producing duplicate beta keys, and `context-1m` is stripped on 401 retry.
+        #expect(client.headersSeen[0]["Anthropic-Beta"] == nil)
+        #expect(client.headersSeen[0]["anthropic-beta"] == "oauth-2025-04-20,context-1m-2025-08-07,compact-2026-01-12")
+        #expect(client.headersSeen[2]["anthropic-beta"] == "oauth-2025-04-20,compact-2026-01-12")
+    }
 }

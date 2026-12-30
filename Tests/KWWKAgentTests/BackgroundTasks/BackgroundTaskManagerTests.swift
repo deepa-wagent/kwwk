@@ -1616,6 +1616,95 @@ struct BackgroundTaskManagerTests {
         #expect(text.contains("task_read({\"task_id\":\"bg_x\"})"))
         #expect(text.contains("task_cancel({\"task_ids\":[\"bg_x\"]})"))
     }
+
+    @Test("adopted foreground output files inside outputDir are owned and cleaned up while external files are preserved")
+    func adoptedManagedOutputFileIsCleanedUp() async throws {
+        let outputDir = makeOutputDir()
+        defer { try? FileManager.default.removeItem(at: outputDir) }
+        let externalDir = makeOutputDir()
+        defer { try? FileManager.default.removeItem(at: externalDir) }
+
+        let manager = BackgroundTaskManager(outputDir: outputDir)
+        let managedFile = await manager.allocateForegroundOutputFile()
+        let externalFile = externalDir.appendingPathComponent("caller-owned.log")
+        FileManager.default.createFile(atPath: externalFile.path, contents: Data("keep".utf8))
+
+        let spec = BackgroundTaskSpec(kind: "bash", label: "fg", description: nil, hardTimeoutSeconds: 60)
+        let (managedId, _) = await manager.adopt(spec: spec, outputFile: managedFile, sessionId: "s") { _ in
+            BackgroundTaskOutcome(success: true, summary: "exit 0")
+        }
+        let (externalId, _) = await manager.adopt(spec: spec, outputFile: externalFile, sessionId: "s") { _ in
+            BackgroundTaskOutcome(success: true, summary: "exit 0")
+        }
+        let settled = await awaitUntil(2000) {
+            let m = await manager.get(managedId)?.status.isTerminal ?? false
+            let e = await manager.get(externalId)?.status.isTerminal ?? false
+            return m && e
+        }
+        #expect(settled)
+
+        await manager.cleanup(olderThanSeconds: -1)
+        #expect(!FileManager.default.fileExists(atPath: managedFile.path), "fg_*.log inside outputDir must be deleted")
+        #expect(FileManager.default.fileExists(atPath: externalFile.path), "caller-owned external file must be preserved")
+
+        // Symlinked directory inside outputDir pointing outside must NOT mark
+        // the external target file as owned/deletable, whereas a symlink alias
+        // to outputDir itself (analogous to macOS /var vs /private/var) IS owned.
+        let escapedDirLink = outputDir.appendingPathComponent("escape-link")
+        try FileManager.default.createSymbolicLink(at: escapedDirLink, withDestinationURL: externalDir)
+        let escapedFile = escapedDirLink.appendingPathComponent("victim.log")
+        let realVictim = externalDir.appendingPathComponent("victim.log")
+        FileManager.default.createFile(atPath: realVictim.path, contents: Data("precious".utf8))
+
+        let aliasParent = makeOutputDir()
+        defer { try? FileManager.default.removeItem(at: aliasParent) }
+        let outputDirAlias = aliasParent.appendingPathComponent("alias-to-output")
+        try FileManager.default.createSymbolicLink(at: outputDirAlias, withDestinationURL: outputDir)
+        let aliasedManagedFile = outputDirAlias.appendingPathComponent("fg_aliased.log")
+        let realAliasedFile = outputDir.appendingPathComponent("fg_aliased.log")
+        FileManager.default.createFile(atPath: realAliasedFile.path, contents: Data("temp".utf8))
+
+        let (escapedId, _) = await manager.adopt(spec: spec, outputFile: escapedFile, sessionId: "s") { _ in
+            BackgroundTaskOutcome(success: true, summary: "exit 0")
+        }
+        let (aliasedId, _) = await manager.adopt(spec: spec, outputFile: aliasedManagedFile, sessionId: "s") { _ in
+            BackgroundTaskOutcome(success: true, summary: "exit 0")
+        }
+        let settledLinks = await awaitUntil(2000) {
+            let e = await manager.get(escapedId)?.status.isTerminal ?? false
+            let a = await manager.get(aliasedId)?.status.isTerminal ?? false
+            return e && a
+        }
+        #expect(settledLinks)
+
+        await manager.cleanup(olderThanSeconds: -1)
+        #expect(FileManager.default.fileExists(atPath: realVictim.path), "symlink traversal outside outputDir must NOT delete external target")
+        #expect(!FileManager.default.fileExists(atPath: realAliasedFile.path), "symlink alias to outputDir (/var vs /private/var) must be cleaned up")
+    }
+
+    @Test("LocalBashOperations kills grandchild holding stdout after leader exits and is reaped")
+    func localBashOperationsKillsGrandchildAfterLeaderReap() async throws {
+        let dir = makeOutputDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ops = LocalBashOperations(cwd: dir.path, environment: ProcessInfo.processInfo.environment)
+
+        let started = Date()
+        do {
+            // Leader shell forks a grandchild that inherits stdout and exits
+            // immediately, so waitpid reaps the leader while stdout remains open.
+            // Timeout must still killpg the process group using spawn-time isGroupLeader.
+            _ = try await ops.execute(
+                command: "(sleep 30) &",
+                timeout: 400,
+                cancellation: nil
+            )
+            Issue.record("expected timeout error")
+        } catch let CodingToolError.commandFailed(stderr, _) {
+            #expect(stderr.contains("timed out"))
+        }
+        let elapsed = Date().timeIntervalSince(started)
+        #expect(elapsed < 6.0, "timeout must kill grandchild process group instead of deadlocking for 30s (took \(elapsed)s)")
+    }
 }
 
 // MARK: - Internal test helpers

@@ -460,6 +460,7 @@ struct SpawnedBashProcess: Sendable {
 final class BashProcessControl: Sendable {
     private struct State {
         var pid: pid_t
+        var isGroupLeader: Bool
         var terminated = false
         var didCancel = false
         var didTimeOut = false
@@ -467,42 +468,52 @@ final class BashProcessControl: Sendable {
 
     private let state: NIOLockedValueBox<State>
 
-    init(pid: pid_t) { self.state = NIOLockedValueBox(State(pid: pid)) }
+    init(pid: pid_t, isGroupLeader: Bool = false) {
+        self.state = NIOLockedValueBox(State(pid: pid, isGroupLeader: isGroupLeader))
+    }
 
-    func setPid(_ pid: pid_t) { state.withLockedValue { $0.pid = pid } }
+    /// Record the spawned process's PID and whether it was started as its own
+    /// process-group leader (`POSIX_SPAWN_SETPGROUP`, pgid 0). Tracking this
+    /// at spawn time avoids calling `getpgid(pid)` later — after the leader is
+    /// reaped, `getpgid(pid)` returns `-1` even while orphaned grandchildren
+    /// still hold stdout/stderr pipes open.
+    func setPid(_ pid: pid_t, isGroupLeader: Bool = true) {
+        state.withLockedValue {
+            $0.pid = pid
+            $0.isGroupLeader = isGroupLeader
+        }
+    }
 
     var didCancel: Bool { state.withLockedValue { $0.didCancel } }
     var didTimeOut: Bool { state.withLockedValue { $0.didTimeOut } }
 
     func terminate() {
-        let pid: pid_t = state.withLockedValue { state in
-            if state.terminated { return 0 }
+        let (pid, isGroupLeader): (pid_t, Bool) = state.withLockedValue { state in
+            if state.terminated { return (0, false) }
             state.terminated = true
             state.didCancel = true
-            return state.pid
+            return (state.pid, state.isGroupLeader)
         }
-        escalate(pid)
+        escalate(pid, isGroupLeader: isGroupLeader)
     }
 
     func timeoutAndTerminate() {
-        let pid: pid_t = state.withLockedValue { state in
-            if state.terminated { return 0 }
+        let (pid, isGroupLeader): (pid_t, Bool) = state.withLockedValue { state in
+            if state.terminated { return (0, false) }
             state.terminated = true
             state.didTimeOut = true
-            return state.pid
+            return (state.pid, state.isGroupLeader)
         }
-        escalate(pid)
+        escalate(pid, isGroupLeader: isGroupLeader)
     }
 
     /// Signal the whole process group, then escalate to SIGKILL if anything
     /// survives. `SpawnedBashProcess` puts the child in a fresh group whose id
     /// equals the shell pid (`POSIX_SPAWN_SETPGROUP` with pgid 0), so signalling
-    /// that group also reaches backgrounded grandchildren.
-    private func escalate(_ pid: pid_t) {
+    /// that group also reaches backgrounded grandchildren even after the
+    /// leader has been reaped.
+    private func escalate(_ pid: pid_t, isGroupLeader: Bool) {
         guard pid > 0 else { return }
-        // Decide once, while the leader is alive, whether the child is its own
-        // group leader; if setpgroup didn't take, fall back to the single pid.
-        let isGroupLeader = getpgid(pid) == pid
         Self.signal(pid, SIGTERM, group: isGroupLeader)
         // Grace period, then SIGKILL survivors. A process-group id is not reused
         // while the group still has members, so a delayed `killpg` is safe even

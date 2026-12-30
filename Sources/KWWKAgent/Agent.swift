@@ -458,6 +458,7 @@ internal struct AutoCompactionBreakerState: Sendable, Equatable {
     var blockedUntil: TimeInterval?
     var blockedUntilWall: TimeInterval?
     var lastFailedOutcome: AgentContextCompactionOutcome?
+    var lastFailure: ProviderFailure?
 }
 
 /// Tiny Sendable mutable boolean for closure capture.
@@ -1037,8 +1038,8 @@ extension Agent {
             break
         case .skip:
             return nil
-        case .failPreflight(let outcome):
-            throw AgentContextPreflightError.compactionFailed(outcome)
+        case .failPreflight(let outcome, let failure):
+            throw AgentContextPreflightError.compactionFailed(outcome, failure: failure)
         }
 
         await emitSynthetic(
@@ -1105,7 +1106,7 @@ extension Agent {
                         inputBudget: inputBudget
                     )
                 }
-                throw AgentContextPreflightError.compactionFailed(outcome)
+                throw AgentContextPreflightError.compactionFailed(outcome, failure: attempt.failure)
             }
             return nil
         }
@@ -1134,7 +1135,7 @@ extension Agent {
     enum AutoCompactionBreakerDecision {
         case allow
         case skip
-        case failPreflight(AgentContextCompactionOutcome)
+        case failPreflight(AgentContextCompactionOutcome, ProviderFailure?)
     }
 
     private enum BreakerInspection {
@@ -1175,7 +1176,7 @@ extension Agent {
                     if isBlockingPreflight {
                         let outcome = breaker.lastFailedOutcome
                             ?? .failed("compaction blocked after \(breaker.category.rawValue) failure")
-                        return .decided(decision: .failPreflight(outcome), generation: generation)
+                        return .decided(decision: .failPreflight(outcome, breaker.lastFailure), generation: generation)
                     }
                     return .decided(decision: .skip, generation: generation)
                 }
@@ -1210,7 +1211,7 @@ extension Agent {
             if isBlockingPreflight {
                 let outcome = breaker.lastFailedOutcome
                     ?? .failed("compaction blocked after \(breaker.category.rawValue) failure")
-                return (.failPreflight(outcome), generation)
+                return (.failPreflight(outcome, breaker.lastFailure), generation)
             }
             return (.skip, generation)
         }
@@ -1266,7 +1267,8 @@ extension Agent {
                     consecutiveFailures: failures,
                     blockedUntil: nil,
                     blockedUntilWall: nil,
-                    lastFailedOutcome: outcome
+                    lastFailedOutcome: outcome,
+                    lastFailure: failure
                 )
                 return
             }
@@ -1308,7 +1310,8 @@ extension Agent {
                     consecutiveFailures: failures,
                     blockedUntil: nowMonotonic + cooldown,
                     blockedUntilWall: nowWall + cooldown,
-                    lastFailedOutcome: outcome
+                    lastFailedOutcome: outcome,
+                    lastFailure: failure
                 )
                 return
             }
@@ -1334,7 +1337,8 @@ extension Agent {
                 consecutiveFailures: failures,
                 blockedUntil: nowMonotonic + cooldown,
                 blockedUntilWall: nowWall + cooldown,
-                lastFailedOutcome: outcome
+                lastFailedOutcome: outcome,
+                lastFailure: failure
             )
         }
     }
@@ -1490,6 +1494,26 @@ extension Agent {
     }
 
     private func handleRunFailure(error: Error, aborted: Bool) async {
+        let capturedFailure: ProviderFailure? = {
+            guard !aborted else { return nil }
+            if let preflight = error as? AgentContextPreflightError {
+                switch preflight {
+                case .compactionFailed(_, let underlying):
+                    if var underlying {
+                        underlying.message = preflight.displayDescription
+                        return underlying
+                    }
+                    return ProviderFailure(message: preflight.displayDescription)
+                case .irreducible:
+                    return ProviderFailure(
+                        message: preflight.displayDescription,
+                        providerCode: "context_length_exceeded",
+                        shouldRetry: false
+                    )
+                }
+            }
+            return ProviderFailure.capture(error)
+        }()
         let failure = AssistantMessage(
             content: [.text(TextContent(text: ""))],
             api: state.model.api,
@@ -1498,6 +1522,7 @@ extension Agent {
             usage: Usage(),
             stopReason: aborted ? .aborted : .error,
             errorMessage: error.displayDescription,
+            failure: capturedFailure,
             timestamp: Timestamp.now()
         )
         state.appendMessage(.assistant(failure))

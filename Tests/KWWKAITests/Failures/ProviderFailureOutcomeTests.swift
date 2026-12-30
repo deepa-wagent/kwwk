@@ -49,4 +49,83 @@ struct ProviderFailureOutcomeTests {
         #expect(ProviderFailure(message: "x", transportDomain: NSURLErrorDomain, transportCode: -999).outcome == .cancelled)
         #expect(ProviderFailure(message: "x", transportDomain: NSPOSIXErrorDomain, transportCode: Int.max).outcome == .unknown)
     }
+
+    @Test("capture unwraps OAuthCredentialSourceError, classifies OAuthRefreshError, and parses HTTPClientError JSON")
+    func captureOAuthAndHTTPClientErrors() {
+        let rejected = OAuthRefreshError(
+            providerId: "anthropic",
+            kind: .rejected,
+            status: 400,
+            detail: #"{"error":"invalid_grant"}"#
+        )
+        let wrappedRejected = OAuthCredentialSourceError(providerId: "anthropic", underlying: rejected)
+        let capturedRejected = ProviderFailure.capture(wrappedRejected)
+        #expect(capturedRejected.category == .authentication)
+        #expect(capturedRejected.isCredentialRejection == true)
+        #expect(capturedRejected.outcome == .signInRequired)
+        #expect(capturedRejected.isRetryable == false)
+
+        // 403 on refresh endpoint is `.unavailable` (e.g. bot check), not a credential rejection.
+        let unavailable = OAuthRefreshError(
+            providerId: "openai-codex",
+            kind: .unavailable,
+            status: 403,
+            detail: "cloudflare challenge"
+        )
+        let capturedUnavailable = ProviderFailure.capture(
+            OAuthCredentialSourceError(providerId: "openai-codex", underlying: unavailable)
+        )
+        #expect(capturedUnavailable.category == .server)
+        #expect(capturedUnavailable.outcome == .serviceUnavailable)
+        #expect(capturedUnavailable.isRetryable == true)
+
+        // HTTPClientError.unexpectedStatus parses structured JSON payloads.
+        let httpError = HTTPClientError.unexpectedStatus(
+            429,
+            body: #"{"error":{"type":"usage_limit_reached","message":"Plan limit reached","resets_at":1800000000}}"#
+        )
+        let capturedHTTP = ProviderFailure.capture(httpError)
+        #expect(capturedHTTP.httpStatus == 429)
+        #expect(capturedHTTP.providerCode == "usage_limit_reached")
+        #expect(capturedHTTP.message == "Plan limit reached")
+        #expect(capturedHTTP.resetsAt == 1_800_000_000)
+        #expect(capturedHTTP.category == .quota)
+        #expect(capturedHTTP.outcome == .quotaExhausted)
+
+        // Anthropic 401 long-context extra-usage refusal is accessDenied, NOT signInRequired.
+        let longContext401 = ProviderFailure(
+            message: "Extra usage is required for long context requests.",
+            httpStatus: 401,
+            providerCode: "authentication_error"
+        )
+        #expect(longContext401.category == .authentication)
+        #expect(longContext401.isCredentialRejection == false)
+        #expect(longContext401.outcome == .accessDenied)
+    }
+
+    @Test("payload extracts Vapor abort reason field into failure message")
+    func payloadExtractsVaporAbortReason() {
+        let vaporAbort = HTTPClientError.unexpectedStatus(
+            402,
+            body: #"{"error":true,"code":"airbuild_llm_quota_exceeded","reason":"Monthly LLM quota exceeded"}"#
+        )
+        let captured = ProviderFailure.capture(vaporAbort)
+        #expect(captured.httpStatus == 402)
+        #expect(captured.providerCode == "airbuild_llm_quota_exceeded")
+        #expect(captured.message == "Monthly LLM quota exceeded")
+        #expect(captured.category == .quota)
+        #expect(captured.outcome == .quotaExhausted)
+
+        let nestedReason = ProviderFailure.payload(
+            .object([
+                "error": .object([
+                    "code": .string("quota_limit"),
+                    "reason": .string("Nested reason detail"),
+                ]),
+            ]),
+            fallback: "fallback"
+        )
+        #expect(nestedReason.providerCode == "quota_limit")
+        #expect(nestedReason.message == "Nested reason detail")
+    }
 }

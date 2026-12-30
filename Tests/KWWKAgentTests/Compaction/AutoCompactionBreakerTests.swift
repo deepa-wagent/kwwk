@@ -998,6 +998,59 @@ struct AutoCompactionBreakerTests {
     private func serverFailure() -> ProviderFailure {
         ProviderFailure(message: "service unavailable", httpStatus: 503)
     }
+
+    @Test("Agent.handleRunFailure attaches structured ProviderFailure on thrown OAuth and preflight errors")
+    func handleRunFailureAttachesProviderFailure() async throws {
+        let model = Model(
+            id: "test-model",
+            name: "Test",
+            api: "anthropic-messages",
+            provider: "anthropic",
+            contextWindow: 100_000,
+            maxTokens: 4_096
+        )
+        let rejectedRefresh = OAuthRefreshError(
+            providerId: "anthropic",
+            kind: .rejected,
+            status: 400,
+            detail: "invalid_grant"
+        )
+        let agent = Agent(
+            initialState: AgentInitialState(model: model),
+            streamFn: { _, _, _ in
+                throw OAuthCredentialSourceError(providerId: "anthropic", underlying: rejectedRefresh)
+            }
+        )
+        try await agent.prompt("hello")
+
+        guard case .assistant(let last)? = agent.state.messages.last else {
+            Issue.record("expected synthetic assistant failure message")
+            return
+        }
+        #expect(last.stopReason == .error)
+        let failure = try #require(last.failure)
+        #expect(failure.category == .authentication)
+        #expect(failure.outcome == .signInRequired)
+
+        // Preflight compaction failure preserves the underlying ProviderFailure.
+        let preflightErr = AgentContextPreflightError.compactionFailed(
+            .failed("insufficient credits"),
+            failure: ProviderFailure(message: "insufficient credits", httpStatus: 402)
+        )
+        let preflightAgent = Agent(
+            initialState: AgentInitialState(model: model),
+            streamFn: { _, _, _ in throw preflightErr }
+        )
+        try await preflightAgent.prompt("hello")
+        guard case .assistant(let preflightLast)? = preflightAgent.state.messages.last else {
+            Issue.record("expected synthetic assistant failure message")
+            return
+        }
+        let preflightFailure = try #require(preflightLast.failure)
+        #expect(preflightFailure.httpStatus == 402)
+        #expect(preflightFailure.category == .quota)
+        #expect(preflightFailure.outcome == .quotaExhausted)
+    }
 }
 
 private final class TestCounter: @unchecked Sendable {

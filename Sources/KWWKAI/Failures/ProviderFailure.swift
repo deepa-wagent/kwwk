@@ -1,4 +1,5 @@
 import Foundation
+import KWWKAuth
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -69,6 +70,30 @@ public struct ProviderFailure: Error, LocalizedError, Codable, Sendable, Hashabl
 
     public static func capture(_ error: any Error) -> Self {
         if let failure = error as? Self { return failure }
+        if let sourceError = error as? OAuthCredentialSourceError {
+            var failure = capture(sourceError.underlying)
+            if failure.message.isEmpty {
+                failure.message = sourceError.displayDescription
+            }
+            return failure
+        }
+        if let refresh = error as? OAuthRefreshError {
+            switch refresh.kind {
+            case .rejected:
+                return Self(
+                    message: refresh.displayDescription,
+                    httpStatus: refresh.status ?? 401,
+                    providerCode: "oauth_refresh_rejected",
+                    shouldRetry: false
+                )
+            case .unavailable:
+                return Self(
+                    message: refresh.displayDescription,
+                    httpStatus: refresh.status,
+                    providerCode: "oauth_refresh_unavailable"
+                )
+            }
+        }
         if let cursor = error as? CursorConnectError {
             let message = cursor.localizedDescription
             switch cursor {
@@ -85,7 +110,10 @@ public struct ProviderFailure: Error, LocalizedError, Codable, Sendable, Hashabl
             return Self(message: "Request was aborted", transportDomain: NSURLErrorDomain, transportCode: -999)
         }
         if case HTTPClientError.unexpectedStatus(let status, let body) = error {
-            return Self(message: body, httpStatus: status)
+            var failure = parseJSONObject(body).map { payload($0, fallback: body) }
+                ?? Self(message: body.isEmpty ? "HTTP \(status)" : body)
+            failure.httpStatus = status
+            return failure
         }
         let ns = error as NSError
         // Preserve the governing outer transport error. Only unwrap unknown
@@ -156,7 +184,12 @@ public struct ProviderFailure: Error, LocalizedError, Codable, Sendable, Hashabl
             ?? seconds(error["resets_in_seconds"]).flatMap { $0 >= 0 ? now.timeIntervalSince1970 + $0 : nil }
         return Self(
             message: String(
-                (string(root["error"]) ?? string(error["message"]) ?? string(root["message"]) ?? fallback).prefix(4096)
+                (string(root["error"])
+                    ?? string(error["message"])
+                    ?? string(root["message"])
+                    ?? string(error["reason"])
+                    ?? string(root["reason"])
+                    ?? fallback).prefix(4096)
             ),
             httpStatus: status,
             providerCode: code,
@@ -296,6 +329,14 @@ public struct ProviderFailure: Error, LocalizedError, Codable, Sendable, Hashabl
     }
 
     public var category: Category {
+        let normalizedCode = providerCode?.lowercased()
+        if normalizedCode == "oauth_refresh_rejected" { return .authentication }
+        if normalizedCode == "oauth_refresh_unavailable" {
+            let status = httpStatus ?? Self.legacyStatus(message)
+            if status == 429 { return .rateLimit }
+            if status == 408 || status == 504 { return .timeout }
+            return .server
+        }
         let status = httpStatus ?? Self.legacyStatus(message)
         // Payment/account failures cannot be repaired by replay, even when a
         // proxy includes transient transport prose or an explicit retry hint.
@@ -529,8 +570,13 @@ public struct ProviderFailure: Error, LocalizedError, Codable, Sendable, Hashabl
         guard category == .authentication else { return false }
         let status = httpStatus ?? Self.legacyStatus(message)
         let code = providerCode?.lowercased()
-        if status == 401 || (status == nil && code == "unauthenticated") { return true }
+        if code == "oauth_refresh_rejected" { return true }
         let text = [providerCode, rawStopReason, message, upstreamMessage].compactMap { $0 }.joined(separator: " ").lowercased()
+        // Anthropic answers a 1M-context beta request on a subscription without
+        // extra usage enabled with 401 "Extra usage is required for long context
+        // requests." The login itself is valid — signing in again does not help.
+        if Self.isLongContextExtraUsageRefusal(text) { return false }
+        if status == 401 || (status == nil && code == "unauthenticated") { return true }
         let policy = ["not allowed", "not supported", "not available", "not enabled", "does not have access", "do not have access",
                       "doesn't have access", "your plan", "upgrade", "region", "country", "subscription"]
         if policy.contains(where: text.contains) { return false }
@@ -540,6 +586,21 @@ public struct ProviderFailure: Error, LocalizedError, Codable, Sendable, Hashabl
                           "invalid_authentication", "authentication_error", "authentication failed", "authentication token",
                           "access token", "bearer token", "security token", "revoked", "unrecognizedclient"]
         return credential.contains(where: text.contains)
+    }
+
+    static func isLongContextExtraUsageRefusal(_ lowercasedText: String) -> Bool {
+        if lowercasedText.contains("extra usage is required for long context") {
+            return true
+        }
+        guard lowercasedText.contains("long context") || lowercasedText.contains("context-1m") else {
+            return false
+        }
+        return lowercasedText.contains("extra usage")
+            || lowercasedText.contains("not enabled")
+            || lowercasedText.contains("not available")
+            || lowercasedText.contains("not supported")
+            || lowercasedText.contains("subscription")
+            || lowercasedText.contains("upgrade")
     }
 
     /// Plan-window exhaustion wording delivered on 401/403 (Kimi Code:

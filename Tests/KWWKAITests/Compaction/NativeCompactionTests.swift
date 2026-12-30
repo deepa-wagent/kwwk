@@ -663,6 +663,101 @@ struct NativeCompactionTests {
         )
         #expect(!responses.supportsNativeCompaction(for: fireworks))
     }
+
+    @Test("Anthropic mid-turn native compaction followed by assistant turn inserts user bridge to prevent consecutive assistants")
+    func anthropicMidTurnCompactionAvoidsConsecutiveAssistants() throws {
+        let assistantTurn = AssistantMessage(
+            content: [
+                .thinking(ThinkingContent(thinking: "plan", thinkingSignature: "sig-1")),
+                .toolCall(ToolCall(id: "tc_1", name: "read", arguments: .object(["path": .string("a.swift")]))),
+            ],
+            api: Self.claude.api,
+            provider: Self.claude.provider,
+            model: Self.claude.id,
+            stopReason: .toolUse
+        )
+        let toolResult = ToolResultMessage(
+            toolCallId: "tc_1",
+            toolName: "read",
+            content: [.text(TextContent(text: "file contents"))]
+        )
+        let encoded = try AnthropicProvider.encodeBody(
+            model: Self.claude,
+            context: Context(messages: [
+                Self.bareRecap(),
+                .assistant(assistantTurn),
+                .toolResult(toolResult),
+            ]),
+            options: nil
+        )
+        let body = try JSONDecoder().decode([String: JSONValue].self, from: encoded)
+        let messages = try #require(body["messages"]?.arrayValue)
+        let roles = messages.compactMap { $0["role"]?.stringValue }
+        #expect(roles == ["assistant", "user", "assistant", "user"])
+        #expect(messages[1]["content"]?.arrayValue?.first?["text"]?.stringValue == AnthropicProvider.continueAfterCompaction)
+        // The real assistant turn keeps its thinking block at index 0.
+        #expect(messages[2]["content"]?.arrayValue?.first?["type"]?.stringValue == "thinking")
+    }
+
+    @Test("ordinary consecutive assistant turns do not inject continueAfterCompaction bridge")
+    func ordinaryConsecutiveAssistantsDoNotInjectCompactionBridge() throws {
+        let a1 = AssistantMessage(
+            content: [.text(TextContent(text: "first reply"))],
+            api: Self.claude.api,
+            provider: Self.claude.provider,
+            model: Self.claude.id
+        )
+        let a2 = AssistantMessage(
+            content: [.text(TextContent(text: "second reply"))],
+            api: Self.claude.api,
+            provider: Self.claude.provider,
+            model: Self.claude.id
+        )
+        let encoded = try AnthropicProvider.encodeBody(
+            model: Self.claude,
+            context: Context(messages: [
+                .user(UserMessage(text: "hi")),
+                .assistant(a1),
+                .assistant(a2),
+                .user(UserMessage(text: "next")),
+            ]),
+            options: nil
+        )
+        let text = String(decoding: encoded, as: UTF8.self)
+        #expect(!text.contains(AnthropicProvider.continueAfterCompaction))
+    }
+
+    @Test("Suffixed Anthropic API replays native compaction payload and context_management")
+    func suffixedAnthropicAPIReplaysNativeCompaction() throws {
+        var compat = ModelCompat()
+        compat.supportsServerCompaction = true
+        let suffixedModel = Model(
+            id: "claude-sonnet-4-6",
+            api: "anthropic-messages-gateway",
+            provider: "custom-anthropic",
+            baseURL: "https://api.anthropic.com",
+            compat: compat
+        )
+        var recap = UserMessage(text: "summary text", source: .compaction)
+        recap.nativeCompaction = NativeCompactionPayload(
+            model: suffixedModel,
+            items: [["type": "compaction", "content": "summary text", "encrypted_content": "sealed-blob"]]
+        )
+        #expect(recap.nativeCompaction?.canReplay(with: suffixedModel) == true)
+        #expect(recap.nativeCompaction?.textSummary == "summary text")
+        #expect(AnthropicProvider.endsWithNativeCompaction([.user(recap)], model: suffixedModel))
+
+        let encoded = try AnthropicProvider.encodeBody(
+            model: suffixedModel,
+            context: Context(messages: [.user(recap), .user(UserMessage(text: "continue"))]),
+            options: nil
+        )
+        let body = try JSONDecoder().decode([String: JSONValue].self, from: encoded)
+        let messages = try #require(body["messages"]?.arrayValue)
+        #expect(messages.first?["role"] == .string("assistant"))
+        #expect(messages.first?["content"]?.arrayValue?.first?["type"] == .string("compaction"))
+        #expect(body["context_management"] != nil)
+    }
 }
 
 private extension JSONValue {
