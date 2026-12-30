@@ -890,16 +890,18 @@ public func makeCallDeferredTool(catalog: ToolCatalog) -> AgentTool {
                 throw CodingToolError.invalidArgument("\(callDeferredToolName): arguments must be a JSON object")
             }
 
+            let directNames = catalog.directToolNames().filter {
+                $0 != callDeferredToolName && $0 != toolSearchToolName
+            }
+            if directNames.contains(name),
+               !catalog.registeredTools.contains(where: { $0.name == name }) {
+                throw CodingToolError.invalidArgument(
+                    "\(callDeferredToolName): '\(name)' is a direct tool, not a deferred tool. Call '\(name)' directly instead of wrapping it in `\(callDeferredToolName)`."
+                )
+            }
+
             guard let target = await catalog.resolveTool(named: name, cancellation: cancellation) else {
                 try cancellation?.throwIfCancelled()
-                let directNames = catalog.directToolNames().filter {
-                    $0 != callDeferredToolName && $0 != toolSearchToolName
-                }
-                if directNames.contains(name) {
-                    throw CodingToolError.invalidArgument(
-                        "\(callDeferredToolName): '\(name)' is a direct tool, not a deferred tool. Call '\(name)' directly instead of wrapping it in `\(callDeferredToolName)`."
-                    )
-                }
                 let deferredNames = catalog.registeredTools.map(\.name)
                 let deferredSuggestions = JSONSchema.closestToolNames(for: name, in: deferredNames, limit: 3)
                 let directSuggestions = JSONSchema.closestToolNames(for: name, in: directNames, limit: 2)

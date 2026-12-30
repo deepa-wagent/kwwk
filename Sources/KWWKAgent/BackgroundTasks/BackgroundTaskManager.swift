@@ -736,6 +736,10 @@ public actor BackgroundTaskManager {
                 attributes: [.posixPermissions: 0o600]
             )
         }
+        let ownsOutputFile: Bool = {
+            guard let preset = presetOutputFile else { return true }
+            return isManagedOutputFile(preset)
+        }()
         tasks[taskId] = Entry(
             spec: spec,
             sessionId: sessionId,
@@ -744,7 +748,7 @@ public actor BackgroundTaskManager {
             runningAt: initialStatus == .running ? Date() : nil,
             completedAt: nil,
             outputFile: file,
-            ownsOutputFile: presetOutputFile == nil,
+            ownsOutputFile: ownsOutputFile,
             cancellation: CancellationHandle(),
             outcome: nil,
             notified: false,
@@ -755,6 +759,19 @@ public actor BackgroundTaskManager {
             terminalOutputOffset: nil
         )
         return (taskId, file)
+    }
+
+    private func isManagedOutputFile(_ file: URL) -> Bool {
+        let resolvedParent = file
+            .deletingLastPathComponent()
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        let resolvedOutputDir = outputDir
+            .resolvingSymlinksInPath()
+            .standardizedFileURL
+            .path
+        return resolvedParent == resolvedOutputDir
     }
 
     private func complete(taskId: String, outcome: BackgroundTaskOutcome) {

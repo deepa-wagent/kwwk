@@ -1122,7 +1122,7 @@ private final class StreamingInflater {
             stream.next_in = srcPtr.baseAddress
             stream.avail_in = uInt(sourceCount)
             var status: Int32 = Z_OK
-            while stream.avail_in > 0 {
+            repeat {
                 status = buffer.withUnsafeMutableBufferPointer { outPtr in
                     stream.next_out = outPtr.baseAddress
                     stream.avail_out = uInt(outPtr.count)
@@ -1135,7 +1135,7 @@ private final class StreamingInflater {
                 }
                 if status == Z_STREAM_END || status == Z_BUF_ERROR { break }
                 if status != Z_OK { return status }
-            }
+            } while stream.avail_in > 0 || stream.avail_out == 0
             return status
         }
 

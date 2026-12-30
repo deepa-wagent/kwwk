@@ -19,18 +19,41 @@ public struct NativeCompactionPayload: Codable, Sendable, Hashable {
         self.fallbackMessages = fallbackMessages
     }
 
+    public static func isAnthropicAPI(_ api: String) -> Bool {
+        api == "anthropic-messages" || api.hasPrefix("anthropic-messages-")
+    }
+
+    public var isAnthropicAPI: Bool {
+        Self.isAnthropicAPI(api)
+    }
+
     public func canReplay(with model: Model) -> Bool {
         guard provider == model.provider && api == model.api,
               model.compat?.supportsServerCompaction != false else { return false }
-        return api != "anthropic-messages" || AnthropicProvider.supportsNativeCompaction(model: model)
+        return !isAnthropicAPI || AnthropicProvider.supportsNativeCompaction(model: model)
     }
 
     public var textSummary: String? {
-        guard api == "anthropic-messages" else { return nil }
+        let compactionTexts = items.compactMap { item -> String? in
+            guard item["type"] == .string("compaction"),
+                  case .string(let text) = item["content"] else { return nil }
+            return text
+        }
+        if !compactionTexts.isEmpty {
+            return compactionTexts.joined(separator: "\n")
+        }
+        guard isAnthropicAPI else { return nil }
         return items.compactMap { item in
             if case .string(let text) = item["content"] { return text }
             return nil
         }.joined(separator: "\n")
+    }
+}
+
+public extension Message {
+    func isReplayableNativeCompaction(for model: Model) -> Bool {
+        guard case .user(let user) = self, let native = user.nativeCompaction else { return false }
+        return native.canReplay(with: model)
     }
 }
 

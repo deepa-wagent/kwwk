@@ -46,10 +46,23 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
     /// Optional route-level `ModelCompat` transform applied to request
     /// encoding, headers, and compaction capability checks.
     public let compatTransform: (@Sendable (ModelCompat?) -> ModelCompat?)?
+    private struct LongContextRefusalKey: Hashable, Sendable {
+        let baseURL: String
+        let modelId: String
+        let credentialFingerprint: String
+    }
+
+    private static let longContextRefusalMaxEntries = 128
+    private static let longContextRefusalTTLSeconds: TimeInterval = 15 * 60
+
     /// SHA-256 hashes of thinking / redacted_thinking signatures that the
     /// endpoint already rejected with 400 `Invalid signature in thinking block`
     /// (e.g. after a relay rotated between upstream orgs or a prefix rewrite).
     private let refusedSignatures = NIOLockedValueBox<Set<String>>([])
+    /// Bounded TTL cache of `(baseURL, model.id, credentialFingerprint)` tuples
+    /// whose endpoint refused `context-1m-2025-08-07`, scoped so one account or
+    /// model never poisons another on a shared singleton `AnthropicProvider`.
+    private let longContextBetaRefusals = NIOLockedValueBox<[LongContextRefusalKey: Date]>([:])
 
     public init(
         api: String = "anthropic-messages",
@@ -104,7 +117,7 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
         guard Self.supportsNativeCompaction(model: effective, baseURL: base) else { return nil }
         let fallbackEnabled = Self.usesServerSideFallback(model: effective, url: url, options: options)
         var nativeContext = context
-        if Self.endsWithAssistantTurn(nativeContext.messages, model: model) {
+        if Self.endsWithAssistantTurn(nativeContext.messages, model: effective) {
             // Do not let an assistant-final transcript become an unsupported
             // prefill; a replayed compaction is an assistant turn too, and
             // this asks to compact rather than the encoder's request to
@@ -122,39 +135,47 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
         if compactOptions.cacheRetention == nil {
             compactOptions.cacheRetention = CacheRetention.none
         }
-        let encoded = try Self.encodeBody(
+        var retry = prepareRetryState(
             model: effective,
-            context: nativeContext,
+            context: context,
             options: compactOptions,
-            systemPromptPrefix: systemPromptPrefix,
-            maximumOutputTokens: maximumOutputTokens,
+            url: url,
             fallbackEnabled: fallbackEnabled,
-            wireModelID: modelIDTransform?(effective)
+            acceptOverride: "application/json",
+            additionalBetas: ["compact-2026-01-12"]
         )
-        var body = try JSONDecoder().decode([String: JSONValue].self, from: encoded)
-        body["stream"] = false
-        body["context_management"] = ["edits": [[
-            "type": "compact_20260112", "trigger": ["type": "input_tokens", "value": 50_000],
-            "pause_after_compaction": true, "instructions": .string(instructions),
-        ]]]
-        var headers = makeHeaders(model: effective, context: context, options: compactOptions, url: url, fallbackEnabled: fallbackEnabled)
-        headers["accept"] = "application/json"
-        let existingBetas = (headers["anthropic-beta"] ?? "")
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        if !existingBetas.contains("compact-2026-01-12") {
-            headers["anthropic-beta"] = (existingBetas + ["compact-2026-01-12"]).joined(separator: ",")
-        }
         // Written as `encodeBody` writes the streaming request.
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let json = try await client.compactionJSON(
-            url: url,
-            headers: headers,
-            body: encoder.encode(body),
-            cancellation: options?.cancellation
-        )
+
+        let json: [String: JSONValue]
+        while true {
+            let encoded = try encodeAnthropicRequest(
+                model: effective,
+                context: nativeContext,
+                options: compactOptions,
+                fallbackEnabled: fallbackEnabled
+            )
+            var body = try JSONDecoder().decode([String: JSONValue].self, from: encoded.body)
+            body["stream"] = false
+            body["context_management"] = ["edits": [[
+                "type": "compact_20260112", "trigger": ["type": "input_tokens", "value": 50_000],
+                "pause_after_compaction": true, "instructions": .string(instructions),
+            ]]]
+            do {
+                json = try await client.compactionJSON(
+                    url: url,
+                    headers: retry.headers,
+                    body: encoder.encode(body),
+                    cancellation: options?.cancellation
+                )
+                break
+            } catch let failure as ProviderFailure
+                where retry.recover(from: failure, sentSignatures: encoded.sentSignatures, on: self)
+            {
+                continue
+            }
+        }
         guard json["stop_reason"] == "compaction" else {
             throw ProviderFailure(
                 message: "Invalid Anthropic compaction completion: expected compaction stop reason",
@@ -252,28 +273,14 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
         // Append a beta flag to any existing `anthropic-beta` value (e.g. the
         // OAuth `claude-code-20250219,oauth-2025-04-20` seed) rather than
         // clobbering it. Anthropic treats `anthropic-beta` as an unordered set.
-        func appendBeta(_ name: String) {
-            var betas: [String] = []
-            for key in headers.keys.sorted() where key.lowercased() == "anthropic-beta" {
-                for value in (headers.removeValue(forKey: key) ?? "").split(separator: ",") {
-                    let value = value.trimmingCharacters(in: .whitespaces)
-                    if !value.isEmpty && !betas.contains(value) { betas.append(value) }
-                }
-            }
-            if !betas.contains(name) { betas.append(name) }
-            headers["anthropic-beta"] = betas.joined(separator: ",")
+        if fallbackEnabled { Self.appendBeta("server-side-fallback-2026-06-01", to: &headers) }
+        if context.messages.contains(where: { $0.isReplayableNativeCompaction(for: model) }) {
+            Self.appendBeta("compact-2026-01-12", to: &headers)
         }
-        if fallbackEnabled { appendBeta("server-side-fallback-2026-06-01") }
-        if context.messages.contains(where: {
-            if case .user(let user) = $0, let native = user.nativeCompaction {
-                return native.api == api && native.canReplay(with: model)
-            }
-            return false
-        }) { appendBeta("compact-2026-01-12") }
         // 1h prompt-cache TTL requires the extended-cache-ttl beta.
         if (options?.cacheRetention ?? .short) == .long,
            model.compat?.supportsLongCacheRetention != false {
-            appendBeta("extended-cache-ttl-2025-04-11")
+            Self.appendBeta("extended-cache-ttl-2025-04-11", to: &headers)
         }
         // Fine-grained tool streaming beta is required only when eager tool
         // input streaming is NOT supported and tools are present (pi inversion,
@@ -281,17 +288,17 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
         let hasTools = !(context.tools?.isEmpty ?? true)
         let supportsEager = model.compat?.supportsEagerToolInputStreaming != false
         if hasTools && !supportsEager {
-            appendBeta("fine-grained-tool-streaming-2025-05-14")
+            Self.appendBeta("fine-grained-tool-streaming-2025-05-14", to: &headers)
         }
         // Interleaved thinking beta, unless the model forces adaptive thinking
         // or the caller opts out. pi defaults `interleavedThinking` to true.
         let adaptive = model.compat?.forceAdaptiveThinking == true
         let interleaved = options?.interleavedThinking ?? true
         if interleaved && !adaptive {
-            appendBeta("interleaved-thinking-2025-05-14")
+            Self.appendBeta("interleaved-thinking-2025-05-14", to: &headers)
         }
         if Self.toolChangePlan(model: model, context: context).anchorsChanges {
-            appendBeta(Self.inlineToolsBeta)
+            Self.appendBeta(Self.inlineToolsBeta, to: &headers)
         }
         if OpenCodeRequestProvider.isOpenCode(provider: model.behaviorProvider, url: url) {
             OpenCodeRequestProvider.applyGatewayHeaders(
@@ -339,6 +346,87 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
         ) != nil
     }
 
+    static let longContextBeta = "context-1m-2025-08-07"
+
+    static func isLongContextBetaRefusal(_ failure: ProviderFailure) -> Bool {
+        guard failure.httpStatus == 400 || failure.httpStatus == 401 else { return false }
+        let lower = [failure.message, failure.upstreamMessage]
+            .compactMap { $0 }
+            .joined(separator: " ")
+            .lowercased()
+        return ProviderFailure.isLongContextExtraUsageRefusal(lower)
+            || lower.contains(longContextBeta)
+    }
+
+    /// Remove a single beta token from any `anthropic-beta` header key
+    /// (case-insensitively). Returns `nil` when the beta was not present.
+    static func strippingBeta(_ beta: String, from headers: [String: String]) -> [String: String]? {
+        var updated = headers
+        var removed = false
+        for key in headers.keys where key.lowercased() == "anthropic-beta" {
+            let parts = (headers[key] ?? "")
+                .split(separator: ",")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let filtered = parts.filter { $0.caseInsensitiveCompare(beta) != .orderedSame }
+            if filtered.count != parts.count {
+                removed = true
+                if filtered.isEmpty {
+                    updated.removeValue(forKey: key)
+                } else {
+                    updated[key] = filtered.joined(separator: ",")
+                }
+            }
+        }
+        return removed ? updated : nil
+    }
+
+    private static func longContextRefusalKey(
+        url: URL,
+        model: Model,
+        headers: [String: String]
+    ) -> LongContextRefusalKey {
+        let authParts = headers
+            .filter {
+                let lower = $0.key.lowercased()
+                return lower == "authorization" || lower == "x-api-key"
+            }
+            .sorted { $0.key.lowercased() < $1.key.lowercased() }
+            .map { "\($0.key.lowercased())=\($0.value)" }
+            .joined(separator: "\n")
+        let fingerprint = authParts.isEmpty
+            ? ""
+            : SHA256.hash(data: Data(authParts.utf8)).map { String(format: "%02x", $0) }.joined()
+        return LongContextRefusalKey(
+            baseURL: url.absoluteString.lowercased(),
+            modelId: model.id,
+            credentialFingerprint: fingerprint
+        )
+    }
+
+    private func isLongContextBetaRefused(for key: LongContextRefusalKey, now: Date = Date()) -> Bool {
+        longContextBetaRefusals.withLockedValue { cache in
+            guard let expiresAt = cache[key] else { return false }
+            if expiresAt <= now {
+                cache.removeValue(forKey: key)
+                return false
+            }
+            return true
+        }
+    }
+
+    private func rememberLongContextBetaRefusal(for key: LongContextRefusalKey, now: Date = Date()) {
+        let expiresAt = now.addingTimeInterval(Self.longContextRefusalTTLSeconds)
+        longContextBetaRefusals.withLockedValue { cache in
+            cache = cache.filter { $0.value > now }
+            if cache.count >= Self.longContextRefusalMaxEntries, cache[key] == nil,
+               let oldest = cache.min(by: { $0.value < $1.value })?.key {
+                cache.removeValue(forKey: oldest)
+            }
+            cache[key] = expiresAt
+        }
+    }
+
     private func currentRefusedSignatures() -> Set<String> {
         refusedSignatures.withLockedValue { $0 }
     }
@@ -353,6 +441,115 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
         }
     }
 
+    private static func appendBeta(_ name: String, to headers: inout [String: String]) {
+        var betas: [String] = []
+        for key in headers.keys.sorted() where key.lowercased() == "anthropic-beta" {
+            for value in (headers.removeValue(forKey: key) ?? "").split(separator: ",") {
+                let value = value.trimmingCharacters(in: .whitespaces)
+                if !value.isEmpty && !betas.contains(where: { $0.caseInsensitiveCompare(value) == .orderedSame }) {
+                    betas.append(value)
+                }
+            }
+        }
+        if !betas.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+            betas.append(name)
+        }
+        headers["anthropic-beta"] = betas.joined(separator: ",")
+    }
+
+    /// One-shot per-request recovery state shared by `run()` and `compact()`:
+    /// stripping rejected thinking signatures and falling back from an
+    /// unauthorized `context-1m-2025-08-07` beta header.
+    private struct RequestRetryState {
+        var headers: [String: String]
+        let longContextKey: LongContextRefusalKey
+        private var retriedSignatures = false
+        private var retriedLongContext = false
+
+        func canRetrySignatures(sentSignatures: Set<String>) -> Bool {
+            !retriedSignatures && !sentSignatures.isEmpty
+        }
+
+        mutating func recordSignatureRefusal(
+            _ sentSignatures: Set<String>,
+            on provider: AnthropicProvider
+        ) {
+            retriedSignatures = true
+            provider.rememberRefusedSignatures(sentSignatures)
+        }
+
+        mutating func recover(
+            from failure: ProviderFailure,
+            sentSignatures: Set<String>,
+            on provider: AnthropicProvider
+        ) -> Bool {
+            if canRetrySignatures(sentSignatures: sentSignatures),
+               AnthropicProvider.isInvalidThinkingSignature(failure) {
+                recordSignatureRefusal(sentSignatures, on: provider)
+                return true
+            }
+            if !retriedLongContext,
+               AnthropicProvider.isLongContextBetaRefusal(failure),
+               let stripped = AnthropicProvider.strippingBeta(
+                   AnthropicProvider.longContextBeta,
+                   from: headers
+               ) {
+                retriedLongContext = true
+                provider.rememberLongContextBetaRefusal(for: longContextKey)
+                headers = stripped
+                return true
+            }
+            return false
+        }
+    }
+
+    private func prepareRetryState(
+        model: Model,
+        context: Context,
+        options: StreamOptions?,
+        url: URL,
+        fallbackEnabled: Bool,
+        acceptOverride: String? = nil,
+        additionalBetas: [String] = []
+    ) -> RequestRetryState {
+        var headers = makeHeaders(
+            model: model,
+            context: context,
+            options: options,
+            url: url,
+            fallbackEnabled: fallbackEnabled
+        )
+        for beta in additionalBetas {
+            Self.appendBeta(beta, to: &headers)
+        }
+        if let acceptOverride {
+            headers["accept"] = acceptOverride
+        }
+        let longContextKey = Self.longContextRefusalKey(url: url, model: model, headers: headers)
+        if isLongContextBetaRefused(for: longContextKey) {
+            headers = Self.strippingBeta(Self.longContextBeta, from: headers) ?? headers
+        }
+        return RequestRetryState(headers: headers, longContextKey: longContextKey)
+    }
+
+    private func encodeAnthropicRequest(
+        model: Model,
+        context: Context,
+        options: StreamOptions?,
+        fallbackEnabled: Bool
+    ) throws -> (body: Data, sentSignatures: Set<String>) {
+        try Self.encodeRequest(
+            model: model,
+            context: context,
+            options: options,
+            systemPromptPrefix: systemPromptPrefix,
+            maximumOutputTokens: maximumOutputTokens,
+            fallbackEnabled: fallbackEnabled,
+            wireModelID: modelIDTransform?(model),
+            refusedSignatures: currentRefusedSignatures()
+        )
+    }
+
     private func run(
         out: AssistantMessageStream,
         model: Model,
@@ -361,24 +558,23 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
     ) async {
         let effective = effectiveModel(model)
         let url = Self.messagesURL(baseURL: effective.baseURL, defaultBaseURL: defaultBaseURL)
-
         let fallbackEnabled = Self.usesServerSideFallback(model: effective, url: url, options: options)
-        let headers = makeHeaders(model: effective, context: context, options: options, url: url, fallbackEnabled: fallbackEnabled)
+        var retry = prepareRetryState(
+            model: effective,
+            context: context,
+            options: options,
+            url: url,
+            fallbackEnabled: fallbackEnabled
+        )
 
-        // Retry once after stripping thinking blocks whose signatures the
-        // endpoint rejected (e.g. relay failover to another Anthropic org).
-        for attempt in 0..<2 {
+        while true {
             let encoded: (body: Data, sentSignatures: Set<String>)
             do {
-                encoded = try Self.encodeRequest(
+                encoded = try encodeAnthropicRequest(
                     model: effective,
                     context: context,
                     options: options,
-                    systemPromptPrefix: systemPromptPrefix,
-                    maximumOutputTokens: maximumOutputTokens,
-                    fallbackEnabled: fallbackEnabled,
-                    wireModelID: modelIDTransform?(effective),
-                    refusedSignatures: currentRefusedSignatures()
+                    fallbackEnabled: fallbackEnabled
                 )
             } catch {
                 let errText = "Failed to encode request: \(error.displayDescription)"
@@ -388,13 +584,13 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
                 return
             }
 
-            let holdSignatureRefusal = attempt == 0 && !encoded.sentSignatures.isEmpty
+            let holdSignatureRefusal = retry.canRetrySignatures(sentSignatures: encoded.sentSignatures)
 
             do {
                 let (response, stream) = try await client.stream(
                     url: url,
                     method: "POST",
-                    headers: headers,
+                    headers: retry.headers,
                     body: encoded.body,
                     cancellation: options?.cancellation
                 )
@@ -406,8 +602,7 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
                 }
                 if response.statusCode >= 400 {
                     let failure = await ProviderFailure.http(response, body: stream)
-                    if holdSignatureRefusal, Self.isInvalidThinkingSignature(failure) {
-                        rememberRefusedSignatures(encoded.sentSignatures)
+                    if retry.recover(from: failure, sentSignatures: encoded.sentSignatures, on: self) {
                         continue
                     }
                     let msg = AssistantMessage.makeError(api: api, model: model, text: failure.message, failure: failure)
@@ -439,7 +634,7 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
                 defer { cancelReg?.cancel() }
                 let signaturesRefused = try await driveTask.value
                 if signaturesRefused {
-                    rememberRefusedSignatures(encoded.sentSignatures)
+                    retry.recordSignatureRefusal(encoded.sentSignatures, on: self)
                     continue
                 }
                 return

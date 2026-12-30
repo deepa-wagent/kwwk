@@ -137,9 +137,14 @@ public actor MCPManager {
         for name in order {
             guard let server = servers[name], server.connectTask == nil else { continue }
             switch server.state {
-            case .failed, .disconnected:
-                // Cancel any sleeping backoff timer so a live tool_search retries now
-                // instead of returning empty while waiting out exponential backoff.
+            case .failed:
+                // Respect active exponential-backoff cooldown on `.failed`
+                // servers so unrelated `tool_search` calls do not hammer a
+                // dead server. Once background retries finish (`reconnectTask == nil`),
+                // retry once on demand.
+                guard server.reconnectTask == nil else { continue }
+                _ = ensureConnecting(name)
+            case .disconnected:
                 _ = ensureConnecting(name)
             case .authorizationRequired:
                 guard server.reconnectTask == nil else { continue }

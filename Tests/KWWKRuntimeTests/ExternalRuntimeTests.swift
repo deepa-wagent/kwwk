@@ -3809,6 +3809,168 @@ struct ExternalRuntimeTests {
         ))
         #expect(exitOutcome == .selected(optionId: "allow_plan"))
     }
+
+    @Test("RuntimeToolBridge excludes task_read and task_cancel alongside legacy task tool names")
+    func runtimeToolBridgeExcludesTaskReadAndCancel() {
+        #expect(RuntimeToolBridge.builtinCodingToolNames.contains("task_read"))
+        #expect(RuntimeToolBridge.builtinCodingToolNames.contains("task_cancel"))
+        #expect(RuntimeToolBridge.builtinCodingToolNames.contains("task_output"))
+        #expect(RuntimeToolBridge.builtinCodingToolNames.contains("task_stop"))
+    }
+
+    @Test("ACPRuntimeSession watchdog enforces bounded ceiling on stuck active tool calls and respects initialize capabilities")
+    func acpWatchdogBoundsStuckToolCallsAndRespectsInitCapabilities() async throws {
+        guard let python = Self.pythonPath else { return }
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("kwwk-acp-ceiling-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let rpcLog = tmp.appendingPathComponent("rpcs.txt")
+        let script = """
+        #!\(python)
+        import json, os, sys, threading, time
+
+        log_path = os.environ["RPC_LOG"]
+        def send(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            params = msg.get("params") or {}
+            with open(log_path, "a") as f:
+                f.write(str(method) + "\\n")
+            if method == "initialize":
+                # Advertise loadSession=True and NO sessionCapabilities.resume
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": True}
+                }})
+            elif method in ("session/new", "session/load", "session/resume"):
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": params.get("sessionId") or "s1", "modelId": "m"}})
+            elif method == "session/prompt":
+                # Emit tool_call start that NEVER completes -> must still trip ceiling!
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": "stuck-1", "name": "hung_tool", "status": "in_progress"}
+                }})
+                time.sleep(30)
+        """
+        let fakeBin = try writeExecutableScript(script, name: "fake-acp-ceiling", in: tmp)
+
+        let session = ACPRuntimeSession(
+            driverConfig: ACPDriverConfig(
+                runtimeId: .agy,
+                command: fakeBin.path,
+                defaultStallTimeoutMs: 150,
+                maxStallRecoveries: 0
+            ),
+            sessionConfig: RuntimeSessionConfig(
+                cwd: tmp.path,
+                model: "m",
+                environment: ["RPC_LOG": rpcLog.path]
+            ),
+            resumeSessionId: "prev-1",
+            backgroundStallTimeoutMs: 400
+        )
+        try await session.connect(resumeExisting: true)
+
+        // Should have gone straight to session/load (skipping unadvertised session/resume).
+        let methods = (try String(contentsOf: rpcLog, encoding: .utf8))
+            .split(separator: "\n")
+            .map(String.init)
+        #expect(methods == ["initialize", "session/load"])
+
+        await #expect(throws: RuntimeError.stalled(timeoutMs: 400)) {
+            try await session.sendPrompt("STUCK_TOOL")
+        }
+        await session.close()
+
+        // Empty `agentCapabilities: {}` (no session capability keys declared)
+        // must keep the fallback probe (`session/resume` -> `session/load`).
+        let emptyCapsLog = tmp.appendingPathComponent("rpcs-empty-caps.txt")
+        let emptyCapsScript = """
+        #!\(python)
+        import json, os, sys
+
+        log_path = os.environ["RPC_LOG"]
+        def send(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            params = msg.get("params") or {}
+            with open(log_path, "a") as f:
+                f.write(str(method) + "\\n")
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {}
+                }})
+            elif method == "session/resume":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": params.get("sessionId") or "s-empty", "modelId": "m"}})
+        """
+        let emptyCapsBin = try writeExecutableScript(emptyCapsScript, name: "fake-acp-empty-caps", in: tmp)
+        let emptyCapsSession = ACPRuntimeSession(
+            driverConfig: ACPDriverConfig(runtimeId: .agy, command: emptyCapsBin.path),
+            sessionConfig: RuntimeSessionConfig(
+                cwd: tmp.path,
+                model: "m",
+                environment: ["RPC_LOG": emptyCapsLog.path]
+            ),
+            resumeSessionId: "prev-empty"
+        )
+        try await emptyCapsSession.connect(resumeExisting: true)
+        await emptyCapsSession.close()
+        let emptyCapsMethods = (try String(contentsOf: emptyCapsLog, encoding: .utf8))
+            .split(separator: "\n")
+            .map(String.init)
+        #expect(emptyCapsMethods == ["initialize", "session/resume"])
+    }
+
+    @Test("AgyAuthManager queryUsage passes SSH_CONNECTION=1 and includes stderr tail on timeout")
+    func agyAuthManagerUsageSetsSSHConnectionAndIncludesStderrOnTimeout() async throws {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("kwwk-agy-usage-env-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let envFile = tmp.appendingPathComponent("ssh_env.txt")
+        let fakeAgy = try writeExecutableScript(
+            """
+            #!/bin/sh
+            printf '%s' "$SSH_CONNECTION" > "\(envFile.path)"
+            echo "waiting-on-auth-daemon" >&2
+            sleep 10
+            """,
+            name: "fake-agy-timeout",
+            in: tmp
+        )
+
+        let manager = AgyAuthManager(binary: fakeAgy.path)
+        do {
+            _ = try await manager.queryUsage(timeoutMs: 250)
+            Issue.record("expected timeout error")
+        } catch let RuntimeError.timeout(message) {
+            #expect(message.contains("timed out after 250ms"))
+            #expect(message.contains("waiting-on-auth-daemon"))
+        }
+        let observedSSH = (try? String(contentsOf: envFile, encoding: .utf8)) ?? ""
+        #expect(!observedSSH.isEmpty, "headless queryUsage must pass SSH_CONNECTION")
+    }
 }
 
 #endif

@@ -453,15 +453,16 @@ struct MCPAuthLifecycleTests {
         #expect(paths[1].hasSuffix(".png"))
     }
 
-    @Test("prepareForSearch cancels sleeping reconnect backoff and reports state transitions")
-    func prepareForSearchCancelsBackoffAndReportsStateTransitions() async throws {
+    @Test("prepareForSearch respects active backoff on failed servers and retries once background retries finish")
+    func prepareForSearchRespectsBackoffAndRetriesExhaustedFailedServers() async throws {
         let attempts = Collector<Int>()
         let states = Collector<MCPServerState>()
         let server = FakeHTTPMCPServer()
         let url = url
-        let manager = MCPManager(
+
+        // 1. Server with active exponential-backoff cooldown must NOT be hammered by prepareForSearch.
+        let backingOffManager = MCPManager(
             configs: [MCPServerConfig(name: "flaky", transport: .http(url: url), startupTimeoutSeconds: startupBound)],
-            // Long backoff (30s): prepareForSearch must cancel it instead of waiting or returning empty.
             reconnectPolicy: MCPReconnectPolicy(maxAttempts: 5, initialDelaySeconds: 30, maxDelaySeconds: 60),
             transportFactory: { _, _ in
                 attempts.append(1)
@@ -472,21 +473,42 @@ struct MCPAuthLifecycleTests {
                 states.append(state)
             }
         )
-        await manager.waitForStartup(timeout: 5)
+        await backingOffManager.waitForStartup(timeout: 5)
         #expect(attempts.values.count == 1)
-        guard case .failed? = await manager.statuses().first?.state else {
+        guard case .failed? = await backingOffManager.statuses().first?.state else {
             Issue.record("expected failed state before prepareForSearch")
             return
         }
+        let settledCoolingDown = await backingOffManager.prepareForSearch(timeout: 5)
+        #expect(settledCoolingDown)
+        #expect(attempts.values.count == 1, "active exponential backoff must not be cancelled on unrelated tool_search")
+        await backingOffManager.shutdown()
 
-        let settled = await manager.prepareForSearch(timeout: 5)
+        // 2. Server whose background retries gave up (maxAttempts == 0 -> reconnectTask == nil) retries on prepareForSearch.
+        let exhaustedAttempts = Collector<Int>()
+        let exhaustedStates = Collector<MCPServerState>()
+        let exhaustedManager = MCPManager(
+            configs: [MCPServerConfig(name: "flaky", transport: .http(url: url), startupTimeoutSeconds: startupBound)],
+            reconnectPolicy: MCPReconnectPolicy(maxAttempts: 0, initialDelaySeconds: 1, maxDelaySeconds: 1),
+            transportFactory: { _, _ in
+                exhaustedAttempts.append(1)
+                if exhaustedAttempts.values.count == 1 { throw MCPError.spawnFailed("transient outage") }
+                return MCPStreamableHTTPTransport(url: url, httpClient: server)
+            },
+            onServerStateChange: { _, state in
+                exhaustedStates.append(state)
+            }
+        )
+        await exhaustedManager.waitForStartup(timeout: 5)
+        #expect(exhaustedAttempts.values.count == 1)
+        let settled = await exhaustedManager.prepareForSearch(timeout: 5)
         #expect(settled)
-        #expect(attempts.values.count == 2)
-        #expect(await manager.statuses().first?.state == .connected)
-        #expect(await manager.tools().count == 2)
-        #expect(states.values.contains { if case .failed = $0 { return true }; return false })
-        #expect(states.values.contains(.connected))
-        await manager.shutdown()
+        #expect(exhaustedAttempts.values.count == 2)
+        #expect(await exhaustedManager.statuses().first?.state == .connected)
+        #expect(await exhaustedManager.tools().count == 2)
+        #expect(exhaustedStates.values.contains { if case .failed = $0 { return true }; return false })
+        #expect(exhaustedStates.values.contains(.connected))
+        await exhaustedManager.shutdown()
     }
 
     @Test("updateServer with same auth provider still reconnects a failed server instead of taking metadata fast path")

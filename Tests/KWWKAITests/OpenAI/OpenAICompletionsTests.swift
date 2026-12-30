@@ -1238,4 +1238,35 @@ struct OpenAICompletionsTests {
         let google = try #require(extra["google"] as? [String: Any])
         #expect(google["thought_signature"] as? String == "call-sig-1")
     }
+
+    @Test("chunk emitting both reasoning_content and thinking_blocks does not duplicate thinking blocks")
+    func doesNotDuplicateThinkingWhenBothReasoningContentAndThinkingBlocksPresent() async throws {
+        let sse = """
+        data: {"id":"c","choices":[{"index":0,"delta":{"reasoning_content":"step 1 ","thinking_blocks":[{"type":"thinking","thinking":"step 1 "}]}}]}
+
+        data: {"id":"c","choices":[{"index":0,"delta":{"reasoning_content":"step 2","thinking_blocks":[{"type":"thinking","thinking":"step 2","signature":"sig-combined"}]}}]}
+
+        data: {"id":"c","choices":[{"index":0,"delta":{"content":"Final answer"}}]}
+
+        data: {"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+        data: [DONE]
+
+        """
+        let client = StubSSEClient(body: sse)
+        let provider = OpenAICompletionsProvider(client: client, defaultAPIKey: "sk-test")
+        let result = await provider.stream(
+            model: Self.model,
+            context: Context(messages: [.user(UserMessage(text: "hi"))]),
+            options: nil
+        ).result()
+
+        let thinkingBlocks = result.content.compactMap { block -> ThinkingContent? in
+            if case .thinking(let th) = block { return th }
+            return nil
+        }
+        #expect(thinkingBlocks.count == 1)
+        #expect(thinkingBlocks.first?.thinking == "step 1 step 2")
+        #expect(thinkingBlocks.first?.thinkingSignature?.contains("sig-combined") == true)
+    }
 }

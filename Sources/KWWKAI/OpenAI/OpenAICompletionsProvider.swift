@@ -301,12 +301,27 @@ public final class OpenAICompletionsProvider: APIProvider, @unchecked Sendable {
                     state.appendText(index: index, text: text)
                     out.push(.textDelta(contentIndex: index, delta: text, partial: state.snapshot()))
                 }
+                // Probe LiteLLM `thinking_blocks` before `reasoning_content`:
+                // relays that mirror both on the same delta carry the richer
+                // structured block (with signature / redacted_thinking) inside
+                // `thinking_blocks`, so skip the plain reasoning field when
+                // `thinking_blocks` already supplies thinking text for this
+                // chunk to avoid emitting duplicate thinking blocks.
+                let liteLLMBlocks = Self.liteLLMThinkingBlocks(from: delta)
+                let hasLiteLLMThinkingText = liteLLMBlocks?.contains(where: { entry in
+                    guard case .object(let block) = entry,
+                          case .string("thinking") = block["type"],
+                          case .string(let text) = block["thinking"] else { return false }
+                    return !text.isEmpty
+                }) == true
+
                 // Reasoning content delta (provider-specific key). Probe in pi's
                 // order — `reasoning_content` (DeepSeek/chutes) first, then
                 // `reasoning` (OpenRouter), then `reasoning_text`. The matched
                 // field name is stashed as the thinking block's signature so the
                 // encoder can round-trip prior reasoning under the same key.
                 let reasoningField: (field: String, text: String)? = {
+                    guard !hasLiteLLMThinkingText else { return nil }
                     if case .string(let r) = delta["reasoning_content"] ?? .null { return ("reasoning_content", r) }
                     if case .string(let r) = delta["reasoning"] ?? .null { return ("reasoning", r) }
                     if case .string(let r) = delta["reasoning_text"] ?? .null { return ("reasoning_text", r) }
@@ -434,7 +449,7 @@ public final class OpenAICompletionsProvider: APIProvider, @unchecked Sendable {
                 }
                 // LiteLLM `thinking_blocks` (direct on delta or mirrored under
                 // `provider_specific_fields.thinking_blocks`). Mirrors omp.
-                if let liteLLMBlocks = Self.liteLLMThinkingBlocks(from: delta) {
+                if let liteLLMBlocks {
                     for entry in liteLLMBlocks {
                         guard case .object(let block) = entry,
                               let result = state.appendLiteLLMThinkingBlock(block) else { continue }

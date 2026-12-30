@@ -704,4 +704,35 @@ struct ToolCatalogTests {
             #expect(message.contains("Did you mean deferred tool: bot_send_message"))
         }
     }
+
+    @Test("call_tool rejects direct tool names before invoking catalog prepare")
+    func callToolRejectsDirectToolBeforePrepare() async throws {
+        actor Counter {
+            var count = 0
+            func inc() { count += 1 }
+            func value() -> Int { count }
+        }
+        let prepareCalls = Counter()
+        let catalog = ToolCatalog(
+            prepare: { _ in await prepareCalls.inc() },
+            exposureMode: .staticProxy
+        )
+        let model = Model(id: "test-model", name: "Test", api: "openai-completions", provider: "test")
+        let agent = Agent(initialState: AgentInitialState(model: model, tools: [makeCalculateTool()]))
+        catalog.bind(to: agent)
+
+        let callTool = makeCallDeferredTool(catalog: catalog)
+        do {
+            _ = try await callTool.execute(
+                "c-direct-fast",
+                .object(["name": .string("calculate"), "arguments": .object([:])]),
+                nil,
+                nil
+            )
+            Issue.record("expected direct tool error")
+        } catch let CodingToolError.invalidArgument(message) {
+            #expect(message.contains("is a direct tool"))
+        }
+        #expect(await prepareCalls.value() == 0, "direct tool rejection must not stall in prepare/resolveTool")
+    }
 }

@@ -35,6 +35,10 @@ public struct ACPInitializeInfo: Sendable, Hashable {
     public var agentVersion: String?
     public var supportsLoadSession: Bool
     public var supportsResumeSession: Bool
+    /// Whether `agentCapabilities` explicitly declared session capability keys
+    /// (`loadSession` or `sessionCapabilities`), making `supportsLoadSession` /
+    /// `supportsResumeSession` authoritative rather than omitted.
+    public var hasDeclaredSessionCapabilities: Bool
     /// Explicit value of `agentCapabilities._meta.antigravity.systemPrompt.append`,
     /// or `nil` when not advertised by the server.
     public var supportsAntigravitySystemPromptAppend: Bool?
@@ -47,6 +51,7 @@ public struct ACPInitializeInfo: Sendable, Hashable {
         agentVersion: String? = nil,
         supportsLoadSession: Bool = false,
         supportsResumeSession: Bool = false,
+        hasDeclaredSessionCapabilities: Bool = false,
         supportsAntigravitySystemPromptAppend: Bool? = nil,
         authMethodIds: [String] = [],
         raw: JSONValue = .object([:])
@@ -56,6 +61,7 @@ public struct ACPInitializeInfo: Sendable, Hashable {
         self.agentVersion = agentVersion
         self.supportsLoadSession = supportsLoadSession
         self.supportsResumeSession = supportsResumeSession
+        self.hasDeclaredSessionCapabilities = hasDeclaredSessionCapabilities
         self.supportsAntigravitySystemPromptAppend = supportsAntigravitySystemPromptAppend
         self.authMethodIds = authMethodIds
         self.raw = raw
@@ -340,8 +346,10 @@ public final class ACPClient: Sendable {
         }
         var supportsLoad = false
         var supportsResume = false
+        var hasDeclaredSessionCaps = false
         var supportsAgyAppend: Bool?
         if case .object(let caps)? = obj["agentCapabilities"] {
+            hasDeclaredSessionCaps = caps["loadSession"] != nil || caps["sessionCapabilities"] != nil
             if case .bool(let flag)? = caps["loadSession"] { supportsLoad = flag }
             if case .object(let sessCaps)? = caps["sessionCapabilities"], sessCaps["resume"] != nil {
                 supportsResume = true
@@ -367,6 +375,7 @@ public final class ACPClient: Sendable {
             agentVersion: agentVersion,
             supportsLoadSession: supportsLoad,
             supportsResumeSession: supportsResume,
+            hasDeclaredSessionCapabilities: hasDeclaredSessionCaps,
             supportsAntigravitySystemPromptAppend: supportsAgyAppend,
             authMethodIds: authMethodIds,
             raw: result
