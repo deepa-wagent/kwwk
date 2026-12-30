@@ -214,6 +214,121 @@ struct SessionCorruptionRecoveryTests {
         #expect(texts(strict.messages) == ["fresh-recap", "after"])
     }
 
+    @Test("EOF-only corruption truncates in place (O(1), same inode) without copying the prefix")
+    func eofCorruptionUsesInPlaceFtruncate() async throws {
+        let (store, dir) = tempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let id = "eof-ftruncate"
+        try await store.append(id: id, cwd: "/w", messages: [user("alpha"), assistant("beta")])
+        let url = dir.appendingPathComponent("\(id).jsonl")
+        let attrsBefore = try FileManager.default.attributesOfItem(atPath: url.path)
+        let inodeBefore = try #require(attrsBefore[.systemFileNumber] as? NSNumber)
+        let validSizeBefore = try #require(attrsBefore[.size] as? NSNumber).uint64Value
+
+        try appendRawBytes(Data(#"{"message":{"role":"assistant","content":[{"text":"cut-mid-write"#.utf8), to: url)
+
+        let recovered = try await store.loadRecoveringCorruptEntries(id: id, scope: .context)
+        #expect(recovered.recoveredCorruptLines == 1)
+        #expect(texts(recovered.loaded.messages) == ["alpha", "beta"])
+
+        let attrsAfter = try FileManager.default.attributesOfItem(atPath: url.path)
+        let inodeAfter = try #require(attrsAfter[.systemFileNumber] as? NSNumber)
+        let sizeAfter = try #require(attrsAfter[.size] as? NSNumber).uint64Value
+        #expect(inodeAfter == inodeBefore, "EOF truncation must use in-place ftruncate, not temp-file copy+rename")
+        #expect(sizeAfter == validSizeBefore)
+
+        let strict = try await store.load(id: id, scope: .full)
+        #expect(texts(strict.messages) == ["alpha", "beta"])
+    }
+
+    @Test("fused entry at EOF salvages and rewrites in place (same inode)")
+    func fusedEOFEntrySalvagesInPlace() async throws {
+        let (store, dir) = tempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let id = "eof-fused-inplace"
+        try await store.append(id: id, cwd: "/w", messages: [user("alpha")])
+
+        let scratchId = "scratch-eof-fused"
+        try await store.append(id: scratchId, cwd: "/w", message: assistant("salvaged-eof"))
+        let scratchURL = dir.appendingPathComponent("\(scratchId).jsonl")
+        let validEntryLine = try String(contentsOf: scratchURL, encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: true)[1]
+
+        let url = dir.appendingPathComponent("\(id).jsonl")
+        let attrsBefore = try FileManager.default.attributesOfItem(atPath: url.path)
+        let inodeBefore = try #require(attrsBefore[.systemFileNumber] as? NSNumber)
+
+        try appendRawBytes(Data((#"{"message":{"truncated":"# + validEntryLine + "\n").utf8), to: url)
+
+        let recovered = try await store.loadRecoveringCorruptEntries(id: id, scope: .context)
+        #expect(recovered.recoveredCorruptLines == 1)
+        #expect(texts(recovered.loaded.messages) == ["alpha", "salvaged-eof"])
+
+        let attrsAfter = try FileManager.default.attributesOfItem(atPath: url.path)
+        let inodeAfter = try #require(attrsAfter[.systemFileNumber] as? NSNumber)
+        #expect(inodeAfter == inodeBefore, "EOF salvage must pwrite+ftruncate in place")
+
+        let strict = try await store.load(id: id, scope: .full)
+        #expect(texts(strict.messages) == ["alpha", "salvaged-eof"])
+    }
+
+    @Test("loadContext skips full-file line counting when prefix exceeds maxLineNumberScanBytes")
+    func loadContextBoundsErrorLineScan() async throws {
+        let (store, dir) = tempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let id = "bounded-line-scan"
+        try await store.append(id: id, cwd: "/w", messages: [
+            user(String(repeating: "a", count: 512)),
+            assistant(String(repeating: "b", count: 512)),
+        ])
+        let url = dir.appendingPathComponent("\(id).jsonl")
+        try appendRawBytes(Data((#"{"message":"corrupt-tail"}"# + "\n").utf8), to: url)
+
+        do {
+            _ = try await store.loadContext(at: url, tailChunkSize: 256, maxLineNumberScanBytes: 64)
+            Issue.record("expected undecodableEntry")
+        } catch let error as SessionStore.SessionStoreError {
+            #expect(error == .undecodableEntry(path: url.path, line: 0))
+        }
+    }
+
+    @Test("list/info reads bounded head+tail without mmap on large append-only sessions")
+    func listInfoReadsBoundedHeadAndTailForLargeFiles() async throws {
+        let (store, dir) = tempStore()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let id = "large-session-info"
+        try await store.append(
+            id: id,
+            cwd: "/proj/large",
+            message: user("first"),
+            model: "m-initial",
+            provider: "p-initial"
+        )
+        // Push the file well past `infoFullScanLimitBytes` (256 KiB).
+        let filler = String(repeating: "X", count: 32_000)
+        for _ in 0..<10 {
+            try await store.append(id: id, cwd: "/proj/large", message: assistant(filler))
+        }
+        try await store.appendMeta(id: id, model: "m-latest", provider: "p-latest", title: "Big Session")
+        try await store.append(id: id, cwd: "/proj/large", message: user("tail message"))
+
+        let url = dir.appendingPathComponent("\(id).jsonl")
+        let size = try #require((try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.uint64Value)
+        #expect(size > SessionStore.infoFullScanLimitBytes)
+
+        let reopened = SessionStore(directory: dir)
+        let info = try #require(await reopened.list().first { $0.id == id })
+        #expect(info.cwd == "/proj/large")
+        #expect(info.model == "m-latest")
+        #expect(info.provider == "p-latest")
+        #expect(info.title == "Big Session")
+        #expect(info.messageCount > 0)
+    }
+
     private func tempStore() -> (SessionStore, URL) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("kwsess-recovery-\(UUID().uuidString)")

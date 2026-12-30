@@ -55,6 +55,90 @@ public enum Truncate {
         return String(format: "%.1fMB", Double(bytes) / 1_048_576.0)
     }
 
+    /// Incremental head-truncation accumulator shared by `truncateHead` and
+    /// streaming file readers so small-file and large-file truncation share a
+    /// single implementation and can never drift.
+    public struct HeadAccumulator: Sendable {
+        public let maxLines: Int
+        public let maxBytes: Int
+        public private(set) var totalLines = 0
+        public private(set) var totalBytes = 0
+        public private(set) var firstLineBytes = 0
+        private var kept: [String] = []
+        private var keptBytes = 0
+        private var truncatedBy: String?
+        private var firstLineExceedsLimit = false
+
+        public init(
+            maxLines: Int = Truncate.defaultMaxLines,
+            maxBytes: Int = Truncate.defaultMaxBytes
+        ) {
+            self.maxLines = maxLines
+            self.maxBytes = maxBytes
+        }
+
+        /// Maximum UTF-8 bytes the next line may occupy and still be kept, or
+        /// `nil` once truncation has already occurred so streaming callers can
+        /// skip buffering bytes and report only line byte counts.
+        public var nextLineByteBudget: Int? {
+            guard truncatedBy == nil, kept.count < maxLines else { return nil }
+            let remaining = maxBytes - keptBytes - (kept.isEmpty ? 0 : 1)
+            return remaining >= 0 ? remaining : nil
+        }
+
+        public mutating func append(_ line: String) {
+            append(byteCount: line.utf8.count) { line }
+        }
+
+        public mutating func append(byteCount: Int, makeLine: () -> String) {
+            let isFirst = totalLines == 0
+            totalLines += 1
+            totalBytes += byteCount + (isFirst ? 0 : 1)
+            if isFirst {
+                firstLineBytes = byteCount
+                if byteCount > maxBytes {
+                    firstLineExceedsLimit = true
+                    truncatedBy = "bytes"
+                    return
+                }
+            }
+            guard truncatedBy == nil else { return }
+            if kept.count >= maxLines {
+                truncatedBy = "lines"
+                return
+            }
+            let needed = byteCount + (kept.isEmpty ? 0 : 1)
+            if keptBytes + needed > maxBytes {
+                truncatedBy = "bytes"
+                return
+            }
+            kept.append(makeLine())
+            keptBytes += needed
+        }
+
+        public func finish() -> Result {
+            if totalLines == 0 {
+                var empty = self
+                empty.append("")
+                return empty.finish()
+            }
+            let output = firstLineExceedsLimit ? "" : kept.joined(separator: "\n")
+            return Result(
+                content: output,
+                truncated: truncatedBy != nil,
+                truncatedBy: truncatedBy,
+                totalLines: totalLines,
+                totalBytes: totalBytes,
+                outputLines: firstLineExceedsLimit ? 0 : kept.count,
+                outputBytes: output.utf8.count,
+                lastLinePartial: false,
+                firstLineExceedsLimit: firstLineExceedsLimit,
+                maxLines: maxLines,
+                maxBytes: maxBytes
+            )
+        }
+    }
+
     /// Head truncation — keep first N lines/bytes. Never returns a partial line
     /// (except when the first line alone exceeds the byte budget).
     public static func truncateHead(
@@ -62,73 +146,11 @@ public enum Truncate {
         maxLines: Int = defaultMaxLines,
         maxBytes: Int = defaultMaxBytes
     ) -> Result {
-        let totalBytes = content.utf8.count
-        let lines = splitLines(content)
-        let totalLines = lines.count
-
-        if totalLines <= maxLines && totalBytes <= maxBytes {
-            return Result(
-                content: content,
-                truncated: false,
-                truncatedBy: nil,
-                totalLines: totalLines,
-                totalBytes: totalBytes,
-                outputLines: totalLines,
-                outputBytes: totalBytes,
-                lastLinePartial: false,
-                firstLineExceedsLimit: false,
-                maxLines: maxLines,
-                maxBytes: maxBytes
-            )
+        var accumulator = HeadAccumulator(maxLines: maxLines, maxBytes: maxBytes)
+        for line in splitLines(content) {
+            accumulator.append(line)
         }
-
-        let firstLineBytes = lines.first?.utf8.count ?? 0
-        if firstLineBytes > maxBytes {
-            return Result(
-                content: "",
-                truncated: true,
-                truncatedBy: "bytes",
-                totalLines: totalLines,
-                totalBytes: totalBytes,
-                outputLines: 0,
-                outputBytes: 0,
-                lastLinePartial: false,
-                firstLineExceedsLimit: true,
-                maxLines: maxLines,
-                maxBytes: maxBytes
-            )
-        }
-
-        var out: [String] = []
-        var outBytes = 0
-        var truncatedBy = "lines"
-        for (i, line) in lines.enumerated() {
-            if i >= maxLines { break }
-            let lineBytes = line.utf8.count + (i > 0 ? 1 : 0)
-            if outBytes + lineBytes > maxBytes {
-                truncatedBy = "bytes"
-                break
-            }
-            out.append(line)
-            outBytes += lineBytes
-        }
-        if out.count >= maxLines && outBytes <= maxBytes {
-            truncatedBy = "lines"
-        }
-        let output = out.joined(separator: "\n")
-        return Result(
-            content: output,
-            truncated: true,
-            truncatedBy: truncatedBy,
-            totalLines: totalLines,
-            totalBytes: totalBytes,
-            outputLines: out.count,
-            outputBytes: output.utf8.count,
-            lastLinePartial: false,
-            firstLineExceedsLimit: false,
-            maxLines: maxLines,
-            maxBytes: maxBytes
-        )
+        return accumulator.finish()
     }
 
     /// Tail truncation — keep the last N lines/bytes. Command output (bash,

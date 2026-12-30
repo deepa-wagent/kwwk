@@ -220,6 +220,91 @@ struct ReadToolTests {
             #expect(!message.contains("file not found"))
         }
     }
+
+    @Test("streaming large-file read matches in-memory read across offsets, limits, UTF-8 boundaries, symlinks, CRLF, and errors")
+    func streamingLargeFileReadParity() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Build a file with multi-byte UTF-8 characters spanning 64 KiB chunk boundaries.
+        let lineBody = "héllo-世界-🚀-" + String(repeating: "x", count: 90)
+        let content = (1...1200).map { "L\($0): \(lineBody)" }.joined(separator: "\n")
+        let file = dir.appendingPathComponent("big-utf8.txt")
+        try write(content, to: file)
+
+        let memoryTool = createReadTool(
+            cwd: dir.path,
+            options: ReadToolOptions(operations: LocalReadOperations(streamingThresholdBytes: .max))
+        )
+        let streamTool = createReadTool(
+            cwd: dir.path,
+            options: ReadToolOptions(operations: LocalReadOperations(streamingThresholdBytes: 128))
+        )
+
+        // 1. Default window (no offset/limit).
+        let memDefault = try await memoryTool.execute("m1", ["path": .string(file.path)], nil, nil)
+        let strDefault = try await streamTool.execute("s1", ["path": .string(file.path)], nil, nil)
+        #expect(textOutput(strDefault) == textOutput(memDefault))
+        #expect(strDefault.details == memDefault.details)
+
+        // 2. Explicit offset + limit well past the first 64 KiB chunk.
+        let memSlice = try await memoryTool.execute("m2", ["path": .string(file.path), "offset": 750, "limit": 25], nil, nil)
+        let strSlice = try await streamTool.execute("s2", ["path": .string(file.path), "offset": 750, "limit": 25], nil, nil)
+        #expect(textOutput(strSlice) == textOutput(memSlice))
+        #expect(strSlice.details == memSlice.details)
+
+        // 3. Zero and negative limits match in-memory output.
+        let memZero = try await memoryTool.execute("m2b", ["path": .string(file.path), "offset": 10, "limit": 0], nil, nil)
+        let strZero = try await streamTool.execute("s2b", ["path": .string(file.path), "offset": 10, "limit": 0], nil, nil)
+        #expect(textOutput(strZero) == textOutput(memZero))
+        #expect(strZero.details == memZero.details)
+
+        // 4. Symlink to a large file resolves target size and streams with exact parity.
+        let link = dir.appendingPathComponent("big-link.txt")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let memLink = try await memoryTool.execute("m-link", ["path": .string(link.path), "offset": 500, "limit": 20], nil, nil)
+        let strLink = try await streamTool.execute("s-link", ["path": .string(link.path), "offset": 500, "limit": 20], nil, nil)
+        #expect(textOutput(strLink) == textOutput(memLink))
+        #expect(strLink.details == memLink.details)
+
+        // 5. Offset out of range throws the same error.
+        await #expect(throws: CodingToolError.offsetOutOfRange(offset: 5000, totalLines: 1200)) {
+            _ = try await streamTool.execute("s3", ["path": .string(file.path), "offset": 5000], nil, nil)
+        }
+
+        // 6. First line exceeding maxBytes matches in-memory formatting.
+        let longLineFile = dir.appendingPathComponent("long-line.txt")
+        try write(String(repeating: "a", count: 60_000) + "\nsecond", to: longLineFile)
+        let memLong = try await memoryTool.execute("m4", ["path": .string(longLineFile.path)], nil, nil)
+        let strLong = try await streamTool.execute("s4", ["path": .string(longLineFile.path)], nil, nil)
+        #expect(textOutput(strLong) == textOutput(memLong))
+        #expect(strLong.details == memLong.details)
+
+        // 7. CRLF file parity.
+        let crlfFile = dir.appendingPathComponent("big-crlf.txt")
+        try write((1...600).map { "Row \($0) café\r\n" }.joined(), to: crlfFile)
+        let memCRLF = try await memoryTool.execute("m-crlf", ["path": .string(crlfFile.path), "offset": 100, "limit": 50], nil, nil)
+        let strCRLF = try await streamTool.execute("s-crlf", ["path": .string(crlfFile.path), "offset": 100, "limit": 50], nil, nil)
+        #expect(textOutput(strCRLF) == textOutput(memCRLF))
+        #expect(strCRLF.details == memCRLF.details)
+
+        // 8. Invalid UTF-8 file is rejected (both mid-file and truncated sequence at EOF).
+        let badUTF8File = dir.appendingPathComponent("bad.bin")
+        var badData = Data(repeating: 0x41, count: 512)
+        badData.append(contentsOf: [0xFF, 0xFE, 0x80])
+        try badData.write(to: badUTF8File)
+        await #expect(throws: CodingToolError.invalidArgument("read: file is not valid UTF-8")) {
+            _ = try await streamTool.execute("s5", ["path": .string(badUTF8File.path)], nil, nil)
+        }
+
+        let truncatedUTF8File = dir.appendingPathComponent("trunc-utf8.bin")
+        var truncData = Data(repeating: 0x41, count: 512)
+        truncData.append(contentsOf: [0xF0, 0x9F]) // incomplete 4-byte emoji at EOF
+        try truncData.write(to: truncatedUTF8File)
+        await #expect(throws: CodingToolError.invalidArgument("read: file is not valid UTF-8")) {
+            _ = try await streamTool.execute("s6", ["path": .string(truncatedUTF8File.path)], nil, nil)
+        }
+    }
 }
 
 @Suite("Write tool")

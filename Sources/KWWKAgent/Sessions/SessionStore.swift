@@ -1,5 +1,12 @@
 import Foundation
 import KWWKAI
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Musl)
+import Musl
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// Append-only JSONL session persistence. `SessionStore()` is disabled and
 /// does not touch disk; the CLI opts into `~/.kwwk/sessions` via
@@ -437,6 +444,18 @@ public actor SessionStore {
     /// single read while keeping memory bounded when a marker is farther back.
     static let defaultTailChunkSize = 256 * 1024
 
+    /// Maximum preceding byte prefix scanned by `loadContext` solely to compute
+    /// an exact 1-based line number for `SessionStoreError.undecodableEntry`.
+    /// Prevents a truncated EOF line on a multi-GB session from triggering a
+    /// full-file scan from byte 0 just to populate an error line number.
+    static let defaultMaxLineNumberScanBytes: UInt64 = 8 * 1024 * 1024
+
+    /// Files up to this size are read boundedly via `FileHandle` in `info(at:)`
+    /// (never `mmap`ed). Larger files read only a fixed head + tail window so
+    /// listing multi-GB append-only sessions stays O(1) in I/O and memory.
+    static let infoFullScanLimitBytes: UInt64 = 256 * 1024
+    static let infoWindowBytes: UInt64 = 64 * 1024
+
     /// Replay a session file into its header, projected resumable context, raw
     /// transcript message entries, and latest metadata. Throws on a
     /// missing/invalid header or unsupported version.
@@ -538,7 +557,11 @@ public actor SessionStore {
         return replay.loaded
     }
 
-    func loadContext(at url: URL, tailChunkSize: Int = defaultTailChunkSize) throws -> LoadedSession {
+    func loadContext(
+        at url: URL,
+        tailChunkSize: Int = defaultTailChunkSize,
+        maxLineNumberScanBytes: UInt64 = defaultMaxLineNumberScanBytes
+    ) throws -> LoadedSession {
         let handle: FileHandle
         do {
             handle = try FileHandle(forReadingFrom: url)
@@ -565,89 +588,32 @@ public actor SessionStore {
             return replay.loaded
         }
 
-        // Scan backwards from EOF in bounded chunks until we hit the newest
-        // compaction marker (or reach `bodyStartOffset` when no compaction
-        // exists). Bytes before that marker are never read from disk.
-        let chunkSize = max(1, tailChunkSize)
-        var cursor = fileSize
-        var fragmentChunks: [Data] = []
-        var collectedReversed: [(data: Data, offset: UInt64, decoded: Entry?)] = []
-        var foundCompaction = false
-
-        func decodeCompactionMarker(_ lineData: Data) -> Entry? {
-            guard Self.contains(lineData, Self.compactionDiscriminator) else { return nil }
-            if let entry = try? Self.decoder.decode(Entry.self, from: lineData),
-               case .compaction = entry {
-                return entry
-            }
-            return nil
-        }
-
-        while cursor > bodyStartOffset && !foundCompaction {
-            let step = UInt64(chunkSize)
-            let readStart = cursor > step ? max(bodyStartOffset, cursor - step) : bodyStartOffset
-            let length = Int(cursor - readStart)
-            let chunk = try Self.readExact(handle: handle, offset: readStart, count: length)
-
-            var segmentEnd = chunk.count
-            chunk.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
-                var i = chunk.count - 1
-                while i >= 0 {
-                    if bytes[i] == 0x0A {
-                        let lineStart = i + 1
-                        let lineData = Self.assembleLine(
-                            prefix: chunk,
-                            range: lineStart..<segmentEnd,
-                            trailingChunksReversed: fragmentChunks
-                        )
-                        fragmentChunks.removeAll(keepingCapacity: true)
-                        segmentEnd = i
-                        if !lineData.isEmpty {
-                            let lineOffset = readStart + UInt64(lineStart)
-                            let marker = decodeCompactionMarker(lineData)
-                            collectedReversed.append((lineData, lineOffset, marker))
-                            if marker != nil {
-                                foundCompaction = true
-                                break
-                            }
-                        }
-                    }
-                    i -= 1
-                }
-            }
-
-            if !foundCompaction {
-                if segmentEnd > 0 {
-                    fragmentChunks.append(Data(chunk[0..<segmentEnd]))
-                }
-                cursor = readStart
-            }
-        }
-
-        if !foundCompaction && !fragmentChunks.isEmpty {
-            let lineData = Self.assembleLine(
-                prefix: nil,
-                range: 0..<0,
-                trailingChunksReversed: fragmentChunks
-            )
-            if !lineData.isEmpty {
-                collectedReversed.append((lineData, bodyStartOffset, nil))
-            }
-        }
-
-        for item in collectedReversed.reversed() {
-            if let cached = item.decoded {
+        let records = try Self.collectContextLines(
+            from: handle,
+            bodyStartOffset: bodyStartOffset,
+            fileSize: fileSize,
+            tailChunkSize: tailChunkSize
+        )
+        for record in records {
+            if let cached = record.decoded {
                 replay.apply(cached)
                 continue
             }
             do {
-                let entry = try Self.decoder.decode(Entry.self, from: item.data)
+                let entry = try Self.decoder.decode(Entry.self, from: record.data)
                 replay.apply(entry)
             } catch {
-                // Only on the error path do we scan preceding bytes to report
-                // the exact 1-based non-empty line number.
-                let preceding = (try? Self.countNonEmptyLines(in: handle, upTo: item.offset)) ?? 0
-                throw SessionStoreError.undecodableEntry(path: url.path, line: preceding + 1)
+                // Only scan preceding bytes for an exact line number when the
+                // prefix is within the bounded scan cap; never walk gigabytes
+                // of history from byte 0 just to format an error line number.
+                let lineNumber: Int
+                if record.offset <= maxLineNumberScanBytes {
+                    let preceding = (try? Self.countNonEmptyLines(in: handle, upTo: record.offset)) ?? 0
+                    lineNumber = preceding + 1
+                } else {
+                    lineNumber = 0
+                }
+                throw SessionStoreError.undecodableEntry(path: url.path, line: lineNumber)
             }
         }
         return replay.loaded
@@ -819,12 +785,37 @@ public actor SessionStore {
         try? handle.close()
 
         if !replacements.isEmpty {
-            try? Self.streamReplaceRanges(
-                in: url,
-                directory: directory,
+            let eofOutcome: EOFTailRepairOutcome
+            if let eofTail = Self.contiguousEOFTailReplacements(
+                replacements: replacements,
                 fileSize: fileSize,
-                replacements: replacements
-            )
+                url: url
+            ) {
+                eofOutcome = Self.truncateAndRewriteEOFTailInPlace(
+                    in: url,
+                    expectedFileSize: fileSize,
+                    truncateOffset: eofTail.truncateOffset,
+                    tailBytes: eofTail.tailBytes
+                )
+            } else {
+                eofOutcome = .fallbackSafe
+            }
+            switch eofOutcome {
+            case .repaired:
+                break
+            case .abortedAfterWrite, .skippedConcurrentModification:
+                // Either in-place mutation already began, or another writer
+                // changed the file's size since our scan; never fall back to
+                // `streamReplaceRanges` with stale offsets / `fileSize`.
+                break
+            case .fallbackSafe:
+                try? Self.streamReplaceRanges(
+                    in: url,
+                    directory: directory,
+                    fileSize: fileSize,
+                    replacements: replacements
+                )
+            }
         }
 
         let loaded = replay.loaded
@@ -1048,6 +1039,154 @@ public actor SessionStore {
             ))
         }
         return records
+    }
+
+    private enum EOFTailRepairOutcome {
+        case repaired
+        case fallbackSafe
+        case skippedConcurrentModification
+        case abortedAfterWrite
+    }
+
+    /// Returns the O(1) in-place EOF truncation plan when every corrupt range
+    /// lies in a contiguous suffix at EOF (with at most blank newline bytes
+    /// between ranges or after the final range). Returns `nil` if any valid
+    /// entry follows a corrupt range, in which case `streamReplaceRanges` must
+    /// be used.
+    private static func contiguousEOFTailReplacements(
+        replacements: [ByteRangeReplacement],
+        fileSize: UInt64,
+        url: URL
+    ) -> (truncateOffset: UInt64, tailBytes: Data)? {
+        let sorted = replacements.sorted { $0.offset < $1.offset }
+        guard let first = sorted.first else { return nil }
+
+        // Collect any small gaps between consecutive corrupt ranges and after
+        // the last range; all gap bytes must be `\n` (empty lines).
+        var gapsToVerify: [(offset: UInt64, count: Int)] = []
+        var totalGapBytes: UInt64 = 0
+        var cursor = first.offset
+        for item in sorted {
+            if item.offset > cursor {
+                let gap = item.offset - cursor
+                totalGapBytes += gap
+                guard totalGapBytes <= 4096 else { return nil }
+                gapsToVerify.append((offset: cursor, count: Int(gap)))
+            }
+            let itemEnd = min(fileSize, item.offset + UInt64(item.length))
+            cursor = max(cursor, itemEnd)
+        }
+        if cursor < fileSize {
+            let trailing = fileSize - cursor
+            totalGapBytes += trailing
+            guard totalGapBytes <= 4096 else { return nil }
+            gapsToVerify.append((offset: cursor, count: Int(trailing)))
+        }
+
+        if !gapsToVerify.isEmpty {
+            guard let reader = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? reader.close() }
+            for gap in gapsToVerify {
+                guard let data = try? readExact(handle: reader, offset: gap.offset, count: gap.count),
+                      data.count == gap.count,
+                      data.allSatisfy({ $0 == 0x0A }) else {
+                    return nil
+                }
+            }
+        }
+
+        var tailBytes = Data()
+        for item in sorted where !item.replacement.isEmpty {
+            tailBytes.append(item.replacement)
+        }
+        return (truncateOffset: first.offset, tailBytes: tailBytes)
+    }
+
+    /// O(1) in-place repair for EOF corruption: verifies the file size matches
+    /// `expectedFileSize` via `fstat(2)`, writes any salvaged trailing bytes
+    /// BEFORE shrinking so a crash cannot lose the salvaged tail, and truncates
+    /// to the exact final offset via `ftruncate(2)` — retrying POSIX syscalls
+    /// on `EINTR` (e.g. JuiceFS/FUSE).
+    private static func truncateAndRewriteEOFTailInPlace(
+        in url: URL,
+        expectedFileSize: UInt64,
+        truncateOffset: UInt64,
+        tailBytes: Data
+    ) -> EOFTailRepairOutcome {
+        var fd: Int32 = -1
+        while true {
+            fd = open(url.path, O_RDWR)
+            if fd >= 0 { break }
+            if errno == EINTR { continue }
+            return .fallbackSafe
+        }
+        defer { _ = close(fd) }
+
+        var st = stat()
+        while fstat(fd, &st) != 0 {
+            if errno == EINTR { continue }
+            return .fallbackSafe
+        }
+        guard st.st_size >= 0, UInt64(st.st_size) == expectedFileSize else {
+            return .skippedConcurrentModification
+        }
+
+        var needsLeadingNewline = false
+        if truncateOffset > 0 {
+            var prevByte: UInt8 = 0
+            while true {
+                let n = pread(fd, &prevByte, 1, off_t(truncateOffset - 1))
+                if n == 1 {
+                    if prevByte != 0x0A { needsLeadingNewline = true }
+                    break
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return .fallbackSafe
+                }
+            }
+        }
+
+        var toWrite = Data()
+        if needsLeadingNewline {
+            toWrite.append(0x0A)
+        }
+        if !tailBytes.isEmpty {
+            toWrite.append(tailBytes)
+            if toWrite.last != 0x0A {
+                toWrite.append(0x0A)
+            }
+        }
+
+        // Write salvaged bytes BEFORE ftruncate so a crash mid-write cannot
+        // truncate away the tail before the replacement lands on disk.
+        if !toWrite.isEmpty {
+            let wroteAll = toWrite.withUnsafeBytes { rawBuffer -> Bool in
+                guard let base = rawBuffer.baseAddress else { return true }
+                var written = 0
+                var writeOffset = off_t(truncateOffset)
+                while written < rawBuffer.count {
+                    let n = pwrite(fd, base.advanced(by: written), rawBuffer.count - written, writeOffset)
+                    if n > 0 {
+                        written += n
+                        writeOffset += off_t(n)
+                    } else if n < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        return false
+                    }
+                }
+                return true
+            }
+            guard wroteAll else { return .abortedAfterWrite }
+        }
+
+        let finalSize = truncateOffset + UInt64(toWrite.count)
+        while ftruncate(fd, off_t(finalSize)) != 0 {
+            if errno == EINTR { continue }
+            return toWrite.isEmpty ? .fallbackSafe : .abortedAfterWrite
+        }
+        return .repaired
     }
 
     /// Stream-copies `url` into a temporary 0600 file while applying sorted
@@ -1614,41 +1753,125 @@ public actor SessionStore {
     }
 
     private func info(at url: URL) throws -> SessionInfo {
-        let raw: Data
+        let handle: FileHandle
         do {
-            raw = try Data(contentsOf: url, options: .mappedIfSafe)
+            handle = try FileHandle(forReadingFrom: url)
         } catch {
             throw SessionStoreError.notFound(url.lastPathComponent)
         }
-        let lineRanges = Self.nonEmptyLineRanges(in: raw)
-        guard let firstRange = lineRanges.first else {
+        defer { try? handle.close() }
+
+        let fileSize = try handle.seekToEnd()
+        guard fileSize > 0 else {
             throw SessionStoreError.missingHeader(url.path)
         }
-        let header = try parseHeader(raw[firstRange], path: url.path)
+        let (headerData, bodyStartOffset) = try Self.readHeaderLine(
+            from: handle,
+            fileSize: fileSize,
+            path: url.path
+        )
+        let header = try parseHeader(headerData, path: url.path)
 
         var model = header.model
         var provider = header.provider
         var title: String?
         var messageCount = 0
-        for range in lineRanges.dropFirst() {
-            let slice = raw[range]
-            // Listing only needs a message count plus the latest meta values, so
-            // never JSON-decode the message bodies (full transcripts, embedded
-            // base64 images) — that is what made `--continue` startup pay for
-            // the entire on-disk history. The encoder writes `.sortedKeys`, so a
-            // transcript-message entry is always `{"message":{…`; classify by
-            // that prefix and skip the decode. Only the small/rare `meta` lines
-            // are decoded (compaction markers are irrelevant to listing).
-            if Self.startsWith(slice, Self.messageLinePrefix) {
-                messageCount += 1
-                continue
+
+        func scanWindow(_ data: Data, skipLeadingPartialLine: Bool, trimTrailingPartialLine: Bool) {
+            guard !data.isEmpty else { return }
+            var start = data.startIndex
+            var end = data.endIndex
+            if skipLeadingPartialLine {
+                guard let nl = data[start..<end].firstIndex(of: 0x0A) else { return }
+                start = data.index(after: nl)
             }
-            guard Self.contains(slice, Self.metaDiscriminator),
-                  case .meta(_, let m, let p, _, let ti)? =
-                    try? Self.decoder.decode(Entry.self, from: slice) else { continue }
-            if let m { model = m }
-            if let p { provider = p }
-            if let ti { title = ti }
+            if trimTrailingPartialLine, start < end {
+                guard let nl = data[start..<end].lastIndex(of: 0x0A) else { return }
+                end = nl
+            }
+            guard start < end else { return }
+            let sliceData = data[start..<end]
+            for range in Self.nonEmptyLineRanges(in: sliceData) {
+                let slice = sliceData[range]
+                // Listing only needs a message count plus the latest meta values, so
+                // never JSON-decode the message bodies (full transcripts, embedded
+                // base64 images). The encoder writes `.sortedKeys`, so a transcript
+                // message entry starts with `{"message":{…`.
+                if Self.startsWith(slice, Self.messageLinePrefix) {
+                    messageCount += 1
+                    continue
+                }
+                if Self.contains(slice, Self.metaDiscriminator),
+                   case .meta(_, let m, let p, _, let ti)? =
+                    try? Self.decoder.decode(Entry.self, from: slice) {
+                    if let m { model = m }
+                    if let p { provider = p }
+                    if let ti { title = ti }
+                    continue
+                }
+                if Self.contains(slice, Self.compactionDiscriminator),
+                   let lightweight = Self.decodeSupersededCompaction(slice),
+                   case .compaction(_, let compaction) = lightweight {
+                    if let m = compaction.model { model = m }
+                    if let p = compaction.provider { provider = p }
+                    if let ti = compaction.title { title = ti }
+                }
+            }
+        }
+
+        if bodyStartOffset < fileSize {
+            let bodySize = fileSize - bodyStartOffset
+            if fileSize <= Self.infoFullScanLimitBytes {
+                let body = try Self.readExact(
+                    handle: handle,
+                    offset: bodyStartOffset,
+                    count: Int(bodySize)
+                )
+                scanWindow(body, skipLeadingPartialLine: false, trimTrailingPartialLine: false)
+            } else {
+                // Bounded O(1) read for large append-only sessions: head window
+                // + tail window, never `mmap`ing or scanning multi-GB files.
+                let headCount = Int(min(Self.infoWindowBytes, bodySize))
+                let headData = try Self.readExact(
+                    handle: handle,
+                    offset: bodyStartOffset,
+                    count: headCount
+                )
+                let headEnd = bodyStartOffset + UInt64(headCount)
+                scanWindow(
+                    headData,
+                    skipLeadingPartialLine: false,
+                    trimTrailingPartialLine: headEnd < fileSize
+                )
+
+                let tailStart = max(
+                    headEnd,
+                    fileSize > Self.infoWindowBytes ? fileSize - Self.infoWindowBytes : bodyStartOffset
+                )
+                if tailStart < fileSize {
+                    let tailCount = Int(fileSize - tailStart)
+                    let tailData = try Self.readExact(
+                        handle: handle,
+                        offset: tailStart,
+                        count: tailCount
+                    )
+                    // Check whether `tailStart` already lands immediately after
+                    // a newline so we don't drop a complete line starting at
+                    // `tailStart` (for example when `tailStart == headEnd`).
+                    let startsMidLine: Bool
+                    if tailStart > bodyStartOffset {
+                        let prev = try Self.readExact(handle: handle, offset: tailStart - 1, count: 1)
+                        startsMidLine = prev.first != 0x0A
+                    } else {
+                        startsMidLine = false
+                    }
+                    scanWindow(
+                        tailData,
+                        skipLeadingPartialLine: startsMidLine,
+                        trimTrailingPartialLine: false
+                    )
+                }
+            }
         }
 
         let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?

@@ -188,29 +188,21 @@ extension SessionStore {
     }
 
     private func loadOrRecover(id: String, scope: LoadScope) throws -> ResolvedResume {
-        do {
-            let loaded = try load(id: id, scope: scope)
-            return ResolvedResume(
-                sessionId: loaded.header.id,
-                messages: loaded.messages,
-                displayMessages: loaded.displayMessages,
-                model: loaded.model,
-                thinkingLevel: loaded.thinkingLevel,
-                persistedCount: loaded.persistedContextCount,
-                resumed: true
-            )
-        } catch SessionStoreError.undecodableEntry {
-            let recovered = try loadRecoveringCorruptEntries(id: id, scope: scope)
-            return ResolvedResume(
-                sessionId: recovered.loaded.header.id,
-                messages: recovered.loaded.messages,
-                displayMessages: recovered.loaded.displayMessages,
-                model: recovered.loaded.model,
-                thinkingLevel: recovered.loaded.thinkingLevel,
-                persistedCount: recovered.loaded.persistedContextCount,
-                resumed: true,
-                recoveredCorruptLines: recovered.recoveredCorruptLines
-            )
-        }
+        // Go straight through `loadRecoveringCorruptEntries` in a single pass
+        // instead of failing through `load()` first: on clean files it does
+        // identical tail-only I/O without touching disk, and on EOF corruption
+        // it avoids both double-reading the tail and `loadContext`'s prefix
+        // line-count scan.
+        let recovered = try loadRecoveringCorruptEntries(id: id, scope: scope)
+        return ResolvedResume(
+            sessionId: recovered.loaded.header.id,
+            messages: recovered.loaded.messages,
+            displayMessages: recovered.loaded.displayMessages,
+            model: recovered.loaded.model,
+            thinkingLevel: recovered.loaded.thinkingLevel,
+            persistedCount: recovered.loaded.persistedContextCount,
+            resumed: true,
+            recoveredCorruptLines: recovered.recoveredCorruptLines
+        )
     }
 }
