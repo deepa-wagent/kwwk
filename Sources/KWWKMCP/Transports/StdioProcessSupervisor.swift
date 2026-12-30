@@ -1,5 +1,5 @@
+import Dispatch
 import Foundation
-import KWWKMCP
 import NIOConcurrencyHelpers
 #if canImport(Darwin)
 import Darwin
@@ -8,6 +8,42 @@ import Musl
 #elseif canImport(Glibc)
 import Glibc
 #endif
+
+/// Errors thrown by `StdioProcessSupervisor`.
+public enum StdioProcessError: Error, LocalizedError, Sendable, Equatable {
+    case unsupportedPlatform
+    case alreadyStarted
+    case workingDirectoryMissing(String)
+    case executableNotFound(String)
+    case pipeFailed(String)
+    case fileActionFailed(String)
+    case spawnFailed(command: String, reason: String)
+    case notConnected
+    case writeFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedPlatform:
+            return "Subprocess supervision is not supported on this platform"
+        case .alreadyStarted:
+            return "StdioProcessSupervisor already started"
+        case .workingDirectoryMissing(let dir):
+            return "Working directory does not exist: \(dir)"
+        case .executableNotFound(let command):
+            return "Executable not found: \(command)"
+        case .pipeFailed(let reason):
+            return "Failed to create stdio pipes: \(reason)"
+        case .fileActionFailed(let reason):
+            return "posix_spawn file action failed: \(reason)"
+        case .spawnFailed(let command, let reason):
+            return "posix_spawn(\(command)) failed: \(reason)"
+        case .notConnected:
+            return "Subprocess stdin is not connected"
+        case .writeFailed(let reason):
+            return "stdin write failed: \(reason)"
+        }
+    }
+}
 
 /// Configuration for launching a supervised stdio child process.
 public struct StdioProcessConfig: Sendable, Hashable {
@@ -56,45 +92,61 @@ public struct StdioProcessExitStatus: Sendable, Hashable {
 
 /// Supervises an external CLI subprocess using `posix_spawn` in its own
 /// process group (`POSIX_SPAWN_SETPGROUP`), with newline-framed stdout,
-/// bounded concurrent stderr capture, serialized stdin writes, and
-/// guaranteed process-group teardown (`SIGTERM` -> grace -> `SIGKILL`).
+/// bounded concurrent stderr capture, serialized stdin writes, an independent
+/// reaper thread that immediately sweeps orphaned grandchildren on leader exit,
+/// and guaranteed process-group teardown (optional stdin-EOF grace -> `SIGTERM`
+/// -> grace -> `SIGKILL`).
 ///
-/// Only supported on macOS and Linux. On iOS and Mac Catalyst, all launch
-/// operations throw `RuntimeError.unsupportedPlatform`.
+/// Only supported on macOS and Linux. On iOS and Mac Catalyst, all launch and
+/// write operations throw `StdioProcessError.unsupportedPlatform` (or its
+/// mapped error if an `errorMapper` was provided).
 public final class StdioProcessSupervisor: Sendable {
     public let config: StdioProcessConfig
+    private let errorMapper: (@Sendable (StdioProcessError) -> any Error)?
+
+    private func mapError(_ error: StdioProcessError) -> any Error {
+        errorMapper?(error) ?? error
+    }
 
     #if os(macOS) || os(Linux)
     private struct State {
         var pid: pid_t = 0
+        var isGroupLeader = false
         var started = false
         var stopped = false
         var exited = false
         var exitStatus: StdioProcessExitStatus?
         var stdinFd: Int32 = -1
         var stderrBuffer = Data()
+        var stderrDrained = false
         var lineContinuation: AsyncThrowingStream<Data, Error>.Continuation?
         var exitWaiters: [CheckedContinuation<StdioProcessExitStatus, Never>] = []
+        var timedExitWaiters: [UUID: CheckedContinuation<StdioProcessExitStatus?, Never>] = [:]
+        var stderrDrainWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     }
 
     private let state = NIOLockedValueBox(State())
     private let writeLock = NIOLock()
 
-    public init(config: StdioProcessConfig) {
+    public init(
+        config: StdioProcessConfig,
+        errorMapper: (@Sendable (StdioProcessError) -> any Error)? = nil
+    ) {
         self.config = config
+        self.errorMapper = errorMapper
     }
 
     deinit {
-        let (pid, stdinFd) = state.withLockedValue { state -> (pid_t, Int32) in
+        let (pid, isGroupLeader, stdinFd) = state.withLockedValue { state -> (pid_t, Bool, Int32) in
             let p = state.exited ? 0 : state.pid
+            let leader = state.isGroupLeader
             let fd = state.stdinFd
             state.stdinFd = -1
-            return (p, fd)
+            return (p, leader, fd)
         }
-        if stdinFd >= 0 { _ = close(stdinFd) }
+        if stdinFd >= 0 { _ = Self.posixClose(stdinFd) }
         if pid > 0 {
-            let isLeader = getpgid(pid) == pid
-            _ = isLeader ? killpg(pid, SIGKILL) : kill(pid, SIGKILL)
+            _ = Self.signalProcess(pid, SIGKILL, group: isGroupLeader)
         }
     }
 
@@ -114,12 +166,23 @@ public final class StdioProcessSupervisor: Sendable {
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Whether the stderr reader has reached EOF (all child stderr bytes captured).
+    public var isStderrDrained: Bool {
+        state.withLockedValue { $0.stderrDrained }
+    }
+
+    /// Append diagnostic bytes (e.g. non-JSON stdout log lines) to the bounded
+    /// stderr tail buffer.
+    public func appendDiagnosticStderr(_ data: Data) {
+        appendStderr(data)
+    }
+
     /// Launch the subprocess and return a stream of complete stdout lines
     /// framed via `NewlineFramer`.
     public func start() throws -> AsyncThrowingStream<Data, Error> {
         try state.withLockedValue { state in
             guard !state.started else {
-                throw RuntimeError.invalidState("StdioProcessSupervisor already started")
+                throw mapError(.alreadyStarted)
             }
             state.started = true
         }
@@ -141,7 +204,7 @@ public final class StdioProcessSupervisor: Sendable {
             let dir = Self.resolvePath(rawCwd, relativeTo: baseDir)
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: dir, isDirectory: &isDir), isDir.boolValue else {
-                throw RuntimeError.processFailed("Working directory does not exist: \(dir)")
+                throw mapError(.workingDirectoryMissing(dir))
             }
             resolvedCwd = dir
         } else {
@@ -153,7 +216,7 @@ public final class StdioProcessSupervisor: Sendable {
             path: env["PATH"],
             relativeTo: resolvedCwd ?? baseDir
         ) else {
-            throw RuntimeError.unavailable(runtime: config.command, reason: "Executable not found: \(config.command)")
+            throw mapError(.executableNotFound(config.command))
         }
 
         var stdinPipe: [Int32] = [-1, -1]
@@ -163,7 +226,7 @@ public final class StdioProcessSupervisor: Sendable {
             Self.closeIfOpen(stdinPipe[0]); Self.closeIfOpen(stdinPipe[1])
             Self.closeIfOpen(stdoutPipe[0]); Self.closeIfOpen(stdoutPipe[1])
             Self.closeIfOpen(stderrPipe[0]); Self.closeIfOpen(stderrPipe[1])
-            throw RuntimeError.processFailed("Failed to create stdio pipes: \(String(cString: strerror(errno)))")
+            throw mapError(.pipeFailed(String(cString: strerror(errno))))
         }
 
         // Prevent leaked descriptors on exec in unrelated child spawns.
@@ -183,11 +246,11 @@ public final class StdioProcessSupervisor: Sendable {
         defer { posix_spawn_file_actions_destroy(&actions) }
 
         do {
-            try Self.checkFileAction(posix_spawn_file_actions_adddup2(&actions, stdinPipe[0], STDIN_FILENO))
-            try Self.checkFileAction(posix_spawn_file_actions_adddup2(&actions, stdoutPipe[1], STDOUT_FILENO))
-            try Self.checkFileAction(posix_spawn_file_actions_adddup2(&actions, stderrPipe[1], STDERR_FILENO))
+            try checkFileAction(posix_spawn_file_actions_adddup2(&actions, stdinPipe[0], STDIN_FILENO))
+            try checkFileAction(posix_spawn_file_actions_adddup2(&actions, stdoutPipe[1], STDOUT_FILENO))
+            try checkFileAction(posix_spawn_file_actions_adddup2(&actions, stderrPipe[1], STDERR_FILENO))
             for fd in [stdinPipe[0], stdinPipe[1], stdoutPipe[0], stdoutPipe[1], stderrPipe[0], stderrPipe[1]] where fd > STDERR_FILENO {
-                try Self.checkFileAction(posix_spawn_file_actions_addclose(&actions, fd))
+                try checkFileAction(posix_spawn_file_actions_addclose(&actions, fd))
             }
         } catch {
             Self.closeIfOpen(stdinPipe[0]); Self.closeIfOpen(stdinPipe[1])
@@ -260,7 +323,7 @@ public final class StdioProcessSupervisor: Sendable {
             Self.closeIfOpen(stdinPipe[1])
             Self.closeIfOpen(stdoutPipe[0])
             Self.closeIfOpen(stderrPipe[0])
-            throw RuntimeError.processFailed("posix_spawn(\(config.command)) failed: \(String(cString: strerror(spawnResult)))")
+            throw mapError(.spawnFailed(command: config.command, reason: String(cString: strerror(spawnResult))))
         }
 
         let spawnedPid = childPid
@@ -268,6 +331,7 @@ public final class StdioProcessSupervisor: Sendable {
         let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
         state.withLockedValue { state in
             state.pid = spawnedPid
+            state.isGroupLeader = true
             state.stdinFd = stdinPipe[1]
             state.lineContinuation = continuation
         }
@@ -275,9 +339,30 @@ public final class StdioProcessSupervisor: Sendable {
         let stdoutFd = stdoutPipe[0]
         let stderrFd = stderrPipe[0]
 
-        // Dedicated stderr drain thread so child never blocks on stderr pipe.
+        // 1. Independent reaper thread: reaps leader as soon as it exits or
+        //    crashes (never blocked by grandchildren holding stdout open),
+        //    immediately sweeps the process group with SIGKILL before marking
+        //    `exited = true` (preventing PID-reuse races), and closes stdin
+        //    under `writeLock` before publishing exit.
         Thread.detachNewThread { [self] in
-            defer { _ = close(stderrFd) }
+            let exitStatus = Self.waitForChild(pid: spawnedPid)
+            _ = Self.signalProcess(spawnedPid, SIGKILL, group: true)
+            publishExit(status: exitStatus)
+            // stdout EOF normally finishes the line stream first once all
+            // buffered output has been delivered. A grandchild that escaped
+            // the process group could still hold stdout open, so finish the
+            // stream after a bounded grace period regardless.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                self?.finishStreamIfNeeded()
+            }
+        }
+
+        // 2. Dedicated stderr drain thread so child never blocks on stderr pipe.
+        Thread.detachNewThread { [self] in
+            defer {
+                _ = Self.posixClose(stderrFd)
+                markStderrDrained()
+            }
             var buf = [UInt8](repeating: 0, count: 4096)
             while true {
                 let n = read(stderrFd, &buf, buf.count)
@@ -293,9 +378,12 @@ public final class StdioProcessSupervisor: Sendable {
             }
         }
 
-        // Dedicated stdout framing thread + waitpid reaper.
+        // 3. Dedicated stdout framing thread.
         Thread.detachNewThread { [self] in
-            defer { _ = close(stdoutFd) }
+            defer {
+                _ = Self.posixClose(stdoutFd)
+                finishStreamIfNeeded()
+            }
             var framer = NewlineFramer()
             var buf = [UInt8](repeating: 0, count: 8192)
             while true {
@@ -316,9 +404,6 @@ public final class StdioProcessSupervisor: Sendable {
             if let remainder = framer.finish() {
                 yieldLine(remainder)
             }
-            // Reap the child once stdout closes so no zombie remains.
-            let exitStatus = Self.waitForChild(pid: spawnedPid)
-            finishProcess(status: exitStatus)
         }
 
         return stream
@@ -332,19 +417,19 @@ public final class StdioProcessSupervisor: Sendable {
         try writeLock.withLock {
             let fd = state.withLockedValue { $0.stopped ? -1 : $0.stdinFd }
             guard fd >= 0 else {
-                throw RuntimeError.notConnected
+                throw mapError(.notConnected)
             }
             try data.withUnsafeBytes { rawBuffer in
                 guard let base = rawBuffer.baseAddress else { return }
                 var written = 0
                 while written < rawBuffer.count {
-                    let n = DarwinOrLinuxWrite(fd, base.advanced(by: written), rawBuffer.count - written)
+                    let n = Self.posixWrite(fd, base.advanced(by: written), rawBuffer.count - written)
                     if n > 0 {
                         written += n
                     } else if n < 0 && errno == EINTR {
                         continue
                     } else {
-                        throw RuntimeError.processFailed("stdin write failed: \(String(cString: strerror(errno)))")
+                        throw mapError(.writeFailed(String(cString: strerror(errno))))
                     }
                 }
             }
@@ -376,7 +461,7 @@ public final class StdioProcessSupervisor: Sendable {
                 return current
             }
             if fd >= 0 {
-                _ = close(fd)
+                _ = Self.posixClose(fd)
             }
         }
     }
@@ -396,38 +481,99 @@ public final class StdioProcessSupervisor: Sendable {
         }
     }
 
+    /// Await process exit up to `timeoutMs`, returning `nil` if the child is
+    /// still running when the timeout elapses. Safe to call from a cancelled
+    /// `Task` (never spins).
+    public func waitForExit(timeoutMs: Int) async -> StdioProcessExitStatus? {
+        let waiterId = UUID()
+        return await withCheckedContinuation { continuation in
+            let immediate: StdioProcessExitStatus? = state.withLockedValue { state in
+                if let status = state.exitStatus { return status }
+                if !state.started { return StdioProcessExitStatus(code: 0, signaled: false) }
+                state.timedExitWaiters[waiterId] = continuation
+                return nil
+            }
+            if let immediate {
+                continuation.resume(returning: immediate)
+                return
+            }
+            let delay = DispatchTimeInterval.milliseconds(max(0, timeoutMs))
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [self] in
+                let timedOut = state.withLockedValue { $0.timedExitWaiters.removeValue(forKey: waiterId) }
+                timedOut?.resume(returning: nil)
+            }
+        }
+    }
+
+    /// Wait up to `timeoutMs` for the stderr reader to reach EOF so
+    /// `stderrTail` captures the child's final output. Safe to call from a
+    /// cancelled `Task`.
+    public func waitForStderrDrain(timeoutMs: Int = 2_000) async {
+        let waiterId = UUID()
+        await withCheckedContinuation { continuation in
+            let ready: Bool = state.withLockedValue { state in
+                if state.stderrDrained || !state.started { return true }
+                state.stderrDrainWaiters[waiterId] = continuation
+                return false
+            }
+            if ready {
+                continuation.resume()
+                return
+            }
+            let delay = DispatchTimeInterval.milliseconds(max(0, timeoutMs))
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [self] in
+                let timedOut = state.withLockedValue { $0.stderrDrainWaiters.removeValue(forKey: waiterId) }
+                timedOut?.resume()
+            }
+        }
+    }
+
     /// Cleanly terminate the entire child process group:
     /// close stdin -> `SIGTERM` to `-pgid` -> wait up to `graceMs` -> `SIGKILL` to `-pgid`.
     public func terminate(graceMs: Int = 1_500) async {
-        let (pid, alreadyExited): (pid_t, Bool) = state.withLockedValue { state in
+        await terminate(stdinCloseGraceMs: 0, graceMs: graceMs)
+    }
+
+    /// Cleanly terminate the entire child process group:
+    /// close stdin -> optional `stdinCloseGraceMs` wait -> `SIGTERM` to `-pgid`
+    /// -> wait up to `graceMs` -> `SIGKILL` to `-pgid`.
+    ///
+    /// Safe to call from a cancelled `Task` (uses uncancelled waits so shutdown
+    /// never turns into a 100% CPU busy-spin) and guarded against PID reuse.
+    public func terminate(stdinCloseGraceMs: Int, graceMs: Int = 1_500) async {
+        let (pid, isLeader, alreadyExited, alreadyStopping): (pid_t, Bool, Bool, Bool) = state.withLockedValue { state in
+            let wasStopping = state.stopped
             state.stopped = true
-            return (state.pid, state.exited)
+            return (state.pid, state.isGroupLeader, state.exited, wasStopping)
         }
         closeStdin()
 
+        // If the reaper already observed exit and swept the process group, do
+        // not signal `pid` again — the OS may already have recycled the PID/PGID.
         guard pid > 0, !alreadyExited else {
             finishStreamIfNeeded()
             return
         }
 
-        let isLeader = getpgid(pid) == pid
-        Self.signalProcess(pid, SIGTERM, group: isLeader)
+        if alreadyStopping {
+            let totalWaitMs = max(0, stdinCloseGraceMs) + max(50, graceMs) + 2_000
+            _ = await waitForExit(timeoutMs: totalWaitMs)
+            finishStreamIfNeeded()
+            return
+        }
 
-        let graceNs = UInt64(max(50, graceMs)) * 1_000_000
-        let deadline = DispatchTime.now().uptimeNanoseconds + graceNs
-        while !state.withLockedValue({ $0.exited }) && DispatchTime.now().uptimeNanoseconds < deadline {
-            try? await Task.sleep(nanoseconds: 25_000_000)
+        if stdinCloseGraceMs > 0 {
+            _ = await waitForExit(timeoutMs: stdinCloseGraceMs)
+        }
+
+        if !state.withLockedValue({ $0.exited }) {
+            Self.signalProcess(pid, SIGTERM, group: isLeader)
+            _ = await waitForExit(timeoutMs: max(50, graceMs))
         }
 
         if !state.withLockedValue({ $0.exited }) {
             Self.signalProcess(pid, SIGKILL, group: isLeader)
-            let killDeadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
-            while !state.withLockedValue({ $0.exited }) && DispatchTime.now().uptimeNanoseconds < killDeadline {
-                try? await Task.sleep(nanoseconds: 20_000_000)
-            }
-        } else if isLeader && killpg(pid, 0) == 0 {
-            // Even after leader exits, sweep any stubborn grandchildren in the group.
-            _ = killpg(pid, SIGKILL)
+            _ = await waitForExit(timeoutMs: 2_000)
         }
 
         finishStreamIfNeeded()
@@ -448,24 +594,38 @@ public final class StdioProcessSupervisor: Sendable {
         }
     }
 
-    private func finishProcess(status: StdioProcessExitStatus) {
+    private func markStderrDrained() {
+        let waiters = state.withLockedValue { state -> [CheckedContinuation<Void, Never>] in
+            state.stderrDrained = true
+            let pending = Array(state.stderrDrainWaiters.values)
+            state.stderrDrainWaiters.removeAll()
+            return pending
+        }
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private func publishExit(status: StdioProcessExitStatus) {
         // Close stdin under `writeLock` before publishing exit so no concurrent
         // writer can ever write to a closed/reused file descriptor.
         closeStdin()
-        let (continuation, waiters) = state.withLockedValue { state -> (
-            AsyncThrowingStream<Data, Error>.Continuation?,
-            [CheckedContinuation<StdioProcessExitStatus, Never>]
+        let (waiters, timedWaiters) = state.withLockedValue { state -> (
+            [CheckedContinuation<StdioProcessExitStatus, Never>],
+            [CheckedContinuation<StdioProcessExitStatus?, Never>]
         ) in
             state.exited = true
             state.exitStatus = status
-            let cont = state.lineContinuation
-            state.lineContinuation = nil
             let w = state.exitWaiters
             state.exitWaiters.removeAll()
-            return (cont, w)
+            let tw = Array(state.timedExitWaiters.values)
+            state.timedExitWaiters.removeAll()
+            return (w, tw)
         }
-        continuation?.finish()
         for waiter in waiters {
+            waiter.resume(returning: status)
+        }
+        for waiter in timedWaiters {
             waiter.resume(returning: status)
         }
     }
@@ -499,12 +659,12 @@ public final class StdioProcessSupervisor: Sendable {
     }
 
     private static func closeIfOpen(_ fd: Int32) {
-        if fd >= 0 { _ = close(fd) }
+        if fd >= 0 { _ = posixClose(fd) }
     }
 
-    private static func checkFileAction(_ code: Int32) throws {
+    private func checkFileAction(_ code: Int32) throws {
         guard code == 0 else {
-            throw RuntimeError.processFailed("posix_spawn file action failed: \(String(cString: strerror(code)))")
+            throw mapError(.fileActionFailed(String(cString: strerror(code))))
         }
     }
 
@@ -520,7 +680,17 @@ public final class StdioProcessSupervisor: Sendable {
         _ = signal(SIGPIPE, SIG_IGN)
     }()
 
-    private func DarwinOrLinuxWrite(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) -> Int {
+    private static func posixClose(_ fd: Int32) -> Int32 {
+        #if canImport(Darwin)
+        return Darwin.close(fd)
+        #elseif canImport(Musl)
+        return Musl.close(fd)
+        #elseif canImport(Glibc)
+        return Glibc.close(fd)
+        #endif
+    }
+
+    private static func posixWrite(_ fd: Int32, _ buf: UnsafeRawPointer, _ count: Int) -> Int {
         #if canImport(Darwin)
         return Darwin.write(fd, buf, count)
         #elseif canImport(Musl)
@@ -568,28 +738,35 @@ public final class StdioProcessSupervisor: Sendable {
 
     #else
 
-    public init(config: StdioProcessConfig) {
+    public init(
+        config: StdioProcessConfig,
+        errorMapper: (@Sendable (StdioProcessError) -> any Error)? = nil
+    ) {
         self.config = config
+        self.errorMapper = errorMapper
     }
 
     public var pid: Int32 { 0 }
     public var isRunning: Bool { false }
     public var stderrTail: String { "" }
+    public var isStderrDrained: Bool { true }
+
+    public func appendDiagnosticStderr(_ data: Data) {}
 
     public func start() throws -> AsyncThrowingStream<Data, Error> {
-        throw RuntimeError.unsupportedPlatform(runtime: "stdio-process")
+        throw mapError(.unsupportedPlatform)
     }
 
     public func write(_ data: Data) throws {
-        throw RuntimeError.unsupportedPlatform(runtime: "stdio-process")
+        throw mapError(.unsupportedPlatform)
     }
 
     public func writeLine(_ data: Data) throws {
-        throw RuntimeError.unsupportedPlatform(runtime: "stdio-process")
+        throw mapError(.unsupportedPlatform)
     }
 
     public func send(_ message: JSONRPCMessage) throws {
-        throw RuntimeError.unsupportedPlatform(runtime: "stdio-process")
+        throw mapError(.unsupportedPlatform)
     }
 
     public func closeStdin() {}
@@ -598,7 +775,15 @@ public final class StdioProcessSupervisor: Sendable {
         StdioProcessExitStatus(code: -1, signaled: false)
     }
 
+    public func waitForExit(timeoutMs: Int) async -> StdioProcessExitStatus? {
+        StdioProcessExitStatus(code: -1, signaled: false)
+    }
+
+    public func waitForStderrDrain(timeoutMs: Int = 2_000) async {}
+
     public func terminate(graceMs: Int = 1_500) async {}
+
+    public func terminate(stdinCloseGraceMs: Int, graceMs: Int = 1_500) async {}
 
     public static func findExecutable(
         _ command: String,
