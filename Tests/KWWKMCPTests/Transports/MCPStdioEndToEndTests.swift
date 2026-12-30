@@ -4,6 +4,13 @@ import Testing
 @testable import KWWKAgent
 @testable import KWWKAI
 @testable import KWWKMCP
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 /// Collects values from `@Sendable` callbacks.
 final class Collector<T: Sendable>: @unchecked Sendable {
@@ -271,6 +278,65 @@ struct MCPStdioEndToEndTests {
         let result = try await manager.callTool(server: "fake", tool: "echo", arguments: ["text": "early"])
         #expect(result.content == [.text("early")])
         await manager.shutdown()
+    }
+
+    @Test("stdio transport terminates its entire process group on close even from a cancelled task")
+    func closeKillsGrandchildrenEvenWhenCancelled() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kwwk-mcp-pgid-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pidFile = dir.appendingPathComponent("grandchild.pid")
+        // Spawn a background grandchild holding sleep open, ignore stdin EOF on
+        // the leader, and trap nothing so SIGTERM/SIGKILL must terminate the group.
+        let script = """
+        sleep 30 >/dev/null 2>&1 &
+        echo $! > "\(pidFile.path)"
+        sleep 30
+        """
+        let transport = MCPStdioTransport(command: "/bin/sh", args: ["-c", script], cwd: dir.path)
+        _ = try await transport.start()
+
+        let hasPid = await waitUntil(timeout: 5) {
+            guard let text = try? String(contentsOf: pidFile, encoding: .utf8)
+                .trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+            return Int32(text) != nil
+        }
+        #expect(hasPid)
+        let grandchildPid = try #require(
+            Int32(String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))
+        )
+        #expect(Self.isProcessAliveAndNotZombie(grandchildPid))
+
+        // Call close() from an already-cancelled Task to prove uncancelled waits
+        // work cleanly without busy-spinning and kill the whole process group.
+        let closeTask = Task {
+            await withTaskCancellationHandler {
+                await transport.close()
+            } onCancel: {}
+        }
+        closeTask.cancel()
+        await closeTask.value
+
+        let grandchildDead = await waitUntil(timeout: 5) {
+            !Self.isProcessAliveAndNotZombie(grandchildPid)
+        }
+        #expect(grandchildDead, "grandchild pid \(grandchildPid) must not survive MCPStdioTransport.close()")
+    }
+
+    private static func isProcessAliveAndNotZombie(_ pid: Int32) -> Bool {
+        guard kill(pid, 0) == 0 else { return false }
+        #if os(Linux)
+        if let stat = try? String(contentsOfFile: "/proc/\(pid)/stat", encoding: .utf8),
+           let closeParen = stat.lastIndex(of: ")") {
+            let afterParen = stat[stat.index(after: closeParen)...].trimmingCharacters(in: .whitespaces)
+            if afterParen.first == "Z" || afterParen.first == "X" {
+                return false
+            }
+        }
+        #endif
+        return true
     }
 }
 #endif
