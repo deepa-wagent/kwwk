@@ -466,6 +466,11 @@ public final class AnthropicProvider: APIProvider, NativeCompactionProvider, @un
         private var retriedSignatures = false
         private var retriedLongContext = false
 
+        init(headers: [String: String], longContextKey: LongContextRefusalKey) {
+            self.headers = headers
+            self.longContextKey = longContextKey
+        }
+
         func canRetrySignatures(sentSignatures: Set<String>) -> Bool {
             !retriedSignatures && !sentSignatures.isEmpty
         }
