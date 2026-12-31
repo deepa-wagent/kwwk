@@ -39,17 +39,14 @@ public struct AfterToolCallResult: Sendable {
     public var content: [ToolResultBlock]?
     public var details: JSONValue?
     public var isError: Bool?
-    public var interruptsDeferredTools: Bool?
     public init(
         content: [ToolResultBlock]? = nil,
         details: JSONValue? = nil,
-        isError: Bool? = nil,
-        interruptsDeferredTools: Bool? = nil
+        isError: Bool? = nil
     ) {
         self.content = content
         self.details = details
         self.isError = isError
-        self.interruptsDeferredTools = interruptsDeferredTools
     }
 }
 

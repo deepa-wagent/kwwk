@@ -522,8 +522,8 @@ struct TaskToolTests {
         #expect(!consumer.hasPendingMessages())
     }
 
-    @Test("multiple polls in one batch are all rejected without waiting")
-    func multiplePollsAreRejectedAsABatch() async throws {
+    @Test("multiple polls in one batch run FIFO on the background task lane without batch rejection")
+    func multiplePollsRunFIFOInOrder() async throws {
         let faux = await registerFauxProvider()
         defer { faux.unregister() }
         let manager = BackgroundTaskManager(outputDir: makeTaskTempDir())
@@ -534,12 +534,12 @@ struct TaskToolTests {
         faux.setResponses([
             .message(fauxAssistantMessage(
                 blocks: [
-                    fauxToolCall(name: "task_poll", arguments: ["task_ids": .array([.string(firstId)])], id: "p1"),
-                    fauxToolCall(name: "task_poll", arguments: ["task_ids": .array([.string(secondId)])], id: "p2"),
+                    fauxToolCall(name: "task_poll", arguments: ["task_ids": .array([.string(firstId)]), "timeout_seconds": .int(1)], id: "p1"),
+                    fauxToolCall(name: "task_poll", arguments: ["task_ids": .array([.string(secondId)]), "timeout_seconds": .int(1)], id: "p2"),
                 ],
                 stopReason: .toolUse
             )),
-            .message(fauxAssistantMessage("recovered")),
+            .message(fauxAssistantMessage("both polled")),
         ])
         let agent = Agent(options: AgentOptions(
             initialState: AgentInitialState(
@@ -549,21 +549,13 @@ struct TaskToolTests {
             toolExecution: .parallel
         ))
 
-        let start = Date()
-        try await agent.prompt("bad polls")
-        #expect(Date().timeIntervalSince(start) < 1)
+        try await agent.prompt("poll both")
         let results = agent.state.messages.compactMap { message -> ToolResultMessage? in
             if case .toolResult(let result) = message { return result }
             return nil
         }
-        #expect(results.count == 2)
-        #expect(results.allSatisfy { $0.isError })
-        #expect(results.allSatisfy { result in
-            result.content.contains { block in
-                if case .text(let text) = block { return text.text.contains("Multiple task_poll calls") }
-                return false
-            }
-        })
+        #expect(results.map(\.toolCallId) == ["p1", "p2"])
+        #expect(results.allSatisfy { !$0.isError })
     }
 
     @Test("non-poll task tools can share one batch")
@@ -956,8 +948,8 @@ struct TaskToolTests {
         #expect(consumer.drainMessages().isEmpty)
     }
 
-    @Test("Cursor inline exec enforces the same turn-scoped poll gate")
-    func cursorInlinePollGate() async throws {
+    @Test("Cursor inline exec rejects duplicate tool call ids without running the duplicate")
+    func cursorSameIdDuplicateIsRejected() async throws {
         let faux = await registerFauxProvider()
         defer { faux.unregister() }
         let manager = BackgroundTaskManager(outputDir: makeTaskTempDir())
@@ -970,170 +962,12 @@ struct TaskToolTests {
         }
         #expect(completed)
 
-        let calls = ["cursor-p1", "cursor-p2"].map { id in
-            ToolCall(
-                id: id,
-                name: "task_poll",
-                arguments: [
-                    "task_ids": .array([.string(taskId)]),
-                    "timeout_seconds": 30,
-                ],
-                cursorExecResolved: true
-            )
-        }
-        let streamFn: StreamFn = { model, _, options in
-            guard let bridge = options?.cursorExecBridge else {
-                throw TaskCursorTestError.missingBridge
-            }
-            let message = AssistantMessage(
-                content: calls.map(AssistantBlock.toolCall),
-                api: model.api,
-                provider: model.provider,
-                model: model.id,
-                stopReason: .stop
-            )
-            let pair = AssistantMessageStream.makeStream()
-            Task {
-                pair.continuation.push(.start(partial: message))
-                async let first = bridge.execute(calls[0])
-                async let second = bridge.execute(calls[1])
-                _ = await (first, second)
-                pair.continuation.push(.done(reason: .stop, message: message))
-                pair.continuation.end(message)
-            }
-            return pair.stream
-        }
-        let agent = Agent(options: AgentOptions(
-            initialState: AgentInitialState(
-                model: faux.getModel(),
-                tools: [createTaskPollTool(manager: manager, sessionId: "s1")]
-            ),
-            streamFn: streamFn,
-            cwd: "/tmp"
-        ))
-
-        let start = Date()
-        try await agent.prompt("inline polls")
-        #expect(Date().timeIntervalSince(start) < 1)
-        let results = agent.state.messages.compactMap { message -> ToolResultMessage? in
-            guard case .toolResult(let result) = message else { return nil }
-            return result
-        }
-        #expect(results.count == 2)
-        // If both calls overlap, the later one also cancels the accepted
-        // poll; if the already-terminal poll wins the race, only the later
-        // call fails. Either way the turn admits at most one poll.
-        #expect(results.filter(\.isError).count >= 1)
-        #expect(results.contains { cursorResultTextForTaskTest($0).contains("Multiple task_poll calls") })
-    }
-
-    @Test("a later Cursor poll cancels the first blocking poll")
-    func cursorLaterPollCancelsFirstBlockingPoll() async throws {
-        let faux = await registerFauxProvider()
-        defer { faux.unregister() }
-        let manager = BackgroundTaskManager(outputDir: makeTaskTempDir())
-        let (firstId, _) = await manager.spawn(
-            runner: TaskNeverRunner(label: "first-never"),
-            sessionId: "s1"
-        )
-        let (secondId, _) = await manager.spawn(
-            runner: TaskNeverRunner(label: "second-never"),
-            sessionId: "s1"
-        )
-        defer { Task { await manager.killAll(sessionId: nil) } }
-
-        let calls = [
-            ToolCall(
-                id: "cursor-slow-p1",
-                name: "task_poll",
-                arguments: [
-                    "task_ids": .array([.string(firstId)]),
-                    "timeout_seconds": 30,
-                ],
-                cursorExecResolved: true
-            ),
-            ToolCall(
-                id: "cursor-later-p2",
-                name: "task_poll",
-                arguments: [
-                    "task_ids": .array([.string(secondId)]),
-                    "timeout_seconds": 30,
-                ],
-                cursorExecResolved: true
-            ),
-        ]
-        let firstEntered = TaskInlineExecutionProbe()
-        let streamFn: StreamFn = { model, _, options in
-            guard let bridge = options?.cursorExecBridge else {
-                throw TaskCursorTestError.missingBridge
-            }
-            let message = AssistantMessage(
-                content: calls.map(AssistantBlock.toolCall),
-                api: model.api,
-                provider: model.provider,
-                model: model.id,
-                stopReason: .stop
-            )
-            let pair = AssistantMessageStream.makeStream()
-            Task {
-                pair.continuation.push(.start(partial: message))
-                async let first = bridge.execute(calls[0])
-                await firstEntered.waitUntilEntered()
-                // Let the real task tool settle into its polling loop. Without
-                // cancellation from the second reservation, awaiting `first`
-                // below would hold this provider stream for 30 seconds.
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                let second = await bridge.execute(calls[1])
-                _ = await (first, second)
-                pair.continuation.push(.done(reason: .stop, message: message))
-                pair.continuation.end(message)
-            }
-            return pair.stream
-        }
-        var tool = createTaskPollTool(manager: manager, sessionId: "s1")
-        let executeTask = tool.execute
-        tool.execute = { callId, args, cancellation, onUpdate in
-            if callId == calls[0].id {
-                await firstEntered.markEntered()
-            }
-            return try await executeTask(callId, args, cancellation, onUpdate)
-        }
-        let agent = Agent(options: AgentOptions(
-            initialState: AgentInitialState(model: faux.getModel(), tools: [tool]),
-            streamFn: streamFn,
-            cwd: "/tmp"
-        ))
-
-        let start = Date()
-        try await agent.prompt("inline blocking polls")
-        #expect(Date().timeIntervalSince(start) < 1)
-        let results = agent.state.messages.compactMap { message -> ToolResultMessage? in
-            guard case .toolResult(let result) = message else { return nil }
-            return result
-        }
-        #expect(results.count == 2)
-        #expect(results.allSatisfy { $0.isError })
-        #expect(results.allSatisfy {
-            cursorResultTextForTaskTest($0).contains("Multiple task_poll calls")
-        })
-    }
-
-    @Test("same-id Cursor poll duplicate cannot slip past a suspended first preparation")
-    func cursorSameIdPollDuplicateCannotLeaveFirstBlocked() async throws {
-        let faux = await registerFauxProvider()
-        defer { faux.unregister() }
-        let manager = BackgroundTaskManager(outputDir: makeTaskTempDir())
-        let (taskId, _) = await manager.spawn(
-            runner: TaskNeverRunner(label: "same-id-never"),
-            sessionId: "s1"
-        )
-        defer { Task { await manager.killAll(sessionId: nil) } }
         let call = ToolCall(
             id: "cursor-same-id-poll",
             name: "task_poll",
             arguments: [
                 "task_ids": .array([.string(taskId)]),
-                "timeout_seconds": 30,
+                "timeout_seconds": 5,
             ],
             cursorExecResolved: true
         )
@@ -1178,18 +1012,16 @@ struct TaskToolTests {
 
         let startedAt = Date()
         try await agent.prompt("same-id inline polls")
-        #expect(Date().timeIntervalSince(startedAt) < 1)
+        #expect(Date().timeIntervalSince(startedAt) < 2)
         let results = agent.state.messages.compactMap { message -> ToolResultMessage? in
             guard case .toolResult(let result) = message else { return nil }
             return result
         }
         #expect(results.count == 2)
-        #expect(results.allSatisfy { $0.isError })
+        #expect(results.filter { !$0.isError }.count == 1)
+        #expect(results.filter(\.isError).count == 1)
         #expect(results.contains {
             cursorResultTextForTaskTest($0).contains("Duplicate tool call id")
-        })
-        #expect(results.contains {
-            cursorResultTextForTaskTest($0).contains("Multiple task_poll calls")
         })
     }
 

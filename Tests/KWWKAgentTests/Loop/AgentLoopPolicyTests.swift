@@ -316,8 +316,8 @@ struct AgentLoopPolicyTests {
         #expect(!retained.contains { $0.toolCallId == "e" })
     }
 
-    @Test("a blocking task_poll mixed with another tool runs after normal siblings")
-    func mixedBlockingPollRunsAfterNormalSiblings() async throws {
+    @Test("a task_poll mixed with a parallel sibling preserves emission order without deferring")
+    func mixedPollPreservesEmissionOrderWithoutDeferring() async throws {
         let faux = await registerFauxProvider()
         defer { faux.unregister() }
         let manager = BackgroundTaskManager()
@@ -342,7 +342,7 @@ struct AgentLoopPolicyTests {
                 ],
                 stopReason: .toolUse
             )),
-            .message(fauxAssistantMessage("batch deferred poll succeeded")),
+            .message(fauxAssistantMessage("mixed poll succeeded")),
         ])
         let events = ToolCallRecorder()
         var pollTool = createTaskPollTool(manager: manager, sessionId: "mixed-poll-parent")
@@ -356,7 +356,7 @@ struct AgentLoopPolicyTests {
         let notify = AgentTool(
             name: "notify",
             label: "notify",
-            description: "sends a progress update before polling",
+            description: "sends a progress update alongside polling",
             parameters: ["type": "object"],
             execute: { _, _, _, _ in
                 await events.record("notify:start")
@@ -375,16 +375,20 @@ struct AgentLoopPolicyTests {
 
         try await agent.prompt("emit a mixed blocking batch")
 
-        // Normal sibling finishes completely before deferred task_poll starts,
-        // even though task_poll appeared first in the assistant message.
-        #expect(await events.snapshot() == ["notify:start", "notify:end", "poll:start", "poll:end"])
+        let recorded = await events.snapshot()
+        #expect(recorded.contains("poll:start"))
+        #expect(recorded.contains("poll:end"))
+        #expect(recorded.contains("notify:start"))
+        #expect(recorded.contains("notify:end"))
         let results = agent.state.messages.compactMap { message -> ToolResultMessage? in
             guard case .toolResult(let result) = message else { return nil }
             return result
         }
-        #expect(results.map(\.toolCallId) == ["mixed-notify", "mixed-poll"])
+        // Results are published strictly in assistant emission order with no reordering.
+        #expect(results.map(\.toolCallId) == ["mixed-poll", "mixed-notify"])
         #expect(results.allSatisfy { !$0.isError })
-        #expect(toolResultText(results[0]) == "notified")
+        #expect(toolResultText(results[0]).contains("bg-ready"))
+        #expect(toolResultText(results[1]) == "notified")
     }
 
     @Test("abort interrupts thrown-error retry backoff")
