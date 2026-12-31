@@ -20,12 +20,6 @@ public struct AgentToolResult: Sendable, Hashable {
     /// Pure UI-side data — never leaves the process, never seen by any
     /// provider. Doesn't affect `content` → wire serialization.
     public var uiDisplay: [String]?
-    /// Process-local signal telling the agent loop that this result requires
-    /// immediate model attention even when `isError` is false (for example, an
-    /// approval gate pause). Deferred (`.afterOthers`) tools in the same batch
-    /// with `onEarlierInterruption == .skip` will skip waiting so control
-    /// returns to the model promptly.
-    public var interruptsDeferredTools: Bool
     /// Process-local delivery transaction carried by results that replace an
     /// automatic runtime notification. It is deliberately internal: providers,
     /// persisted transcripts, and SDK callers only see the paired tool result.
@@ -35,14 +29,12 @@ public struct AgentToolResult: Sendable, Hashable {
         content: [ToolResultBlock],
         details: JSONValue? = nil,
         runtimeEvents: [AgentRuntimeEvent]? = nil,
-        uiDisplay: [String]? = nil,
-        interruptsDeferredTools: Bool = false
+        uiDisplay: [String]? = nil
     ) {
         self.content = content
         self.details = details
         self.runtimeEvents = runtimeEvents
         self.uiDisplay = uiDisplay
-        self.interruptsDeferredTools = interruptsDeferredTools
         self.retentionLease = nil
     }
 }

@@ -4,7 +4,7 @@ import NIOConcurrencyHelpers
 
 public typealias AgentEventSink = @Sendable (AgentEvent) async -> Void
 
-private let singleInTurnCancellationReason = "single-in-turn-conflict"
+private let siblingInterruptedPollReason = "sibling_interrupted"
 
 /// Stateless loop driver. `Agent` wraps this with state management, cancellation,
 /// and subscription fan-out.
@@ -854,7 +854,6 @@ public enum AgentLoop {
                         await inlineAttempt.invalidateAndWait(reason: "credential-renewed-retry")
                         let discarded = cursorResults.drain()
                         turnToolState.rollbackLeases(for: discarded.map(\.toolCallId))
-                        turnToolState.resetPollGateForRetry()
                         if emittedStart {
                             await emit(.streamRewind)
                         }
@@ -868,7 +867,6 @@ public enum AgentLoop {
                         await inlineAttempt.invalidateAndWait(reason: "account-failover-auth")
                         let discarded = cursorResults.drain()
                         turnToolState.rollbackLeases(for: discarded.map(\.toolCallId))
-                        turnToolState.resetPollGateForRetry()
                         if emittedStart {
                             await emit(.streamRewind)
                         }
@@ -900,7 +898,6 @@ public enum AgentLoop {
                     await inlineAttempt.invalidateAndWait(reason: "account-failover")
                     let discarded = cursorResults.drain()
                     turnToolState.rollbackLeases(for: discarded.map(\.toolCallId))
-                    turnToolState.resetPollGateForRetry()
                     if emittedStart {
                         await emit(.streamRewind)
                     }
@@ -929,7 +926,6 @@ public enum AgentLoop {
                     // retried stream produces fresh pairs.
                     let discarded = cursorResults.drain()
                     turnToolState.rollbackLeases(for: discarded.map(\.toolCallId))
-                    turnToolState.resetPollGateForRetry()
                     if emittedStart {
                         await emit(.streamRewind)
                     }
@@ -1013,7 +1009,6 @@ public enum AgentLoop {
                         renewalSourceError = sourceErr
                     }
                     if renewed {
-                        turnToolState.resetPollGateForRetry()
                         if emittedStart {
                             await emit(.streamRewind)
                         }
@@ -1021,7 +1016,6 @@ public enum AgentLoop {
                         continue
                     }
                     if let switched = try await tryAccountFailover(capturedFailure) {
-                        turnToolState.resetPollGateForRetry()
                         if emittedStart {
                             await emit(.streamRewind)
                         }
@@ -1044,7 +1038,6 @@ public enum AgentLoop {
                    let switched = try await tryAccountFailover(capturedFailure) {
                     let discarded = cursorResults.drain()
                     turnToolState.rollbackLeases(for: discarded.map(\.toolCallId))
-                    turnToolState.resetPollGateForRetry()
                     if emittedStart {
                         await emit(.streamRewind)
                     }
@@ -1061,7 +1054,6 @@ public enum AgentLoop {
                    let delayMs = retryPolicy.delay(for: capturedFailure, attempt: attemptIndex, jitter: .random(in: 0.75...1)) {
                     let discarded = cursorResults.drain()
                     turnToolState.rollbackLeases(for: discarded.map(\.toolCallId))
-                    turnToolState.resetPollGateForRetry()
                     if emittedStart {
                         await emit(.streamRewind)
                     }
@@ -1208,7 +1200,7 @@ public enum AgentLoop {
                 turnToolState: turnToolState,
                 emitMessageEvents: false,
                 emit: emit
-            ).message
+            )
         }
 
         // Cursor invokes tools online, before the enclosing assistant message
@@ -1216,7 +1208,6 @@ public enum AgentLoop {
         // path. Execute the first id at most once across stream retries and
         // reject every later occurrence before it reaches hooks or tool code.
         guard turnToolState.reserveCursorCallId(call.id) else {
-            turnToolState.cancelActiveCursorSingleInTurn(matching: call.id)
             return await finalize(
                 call: call,
                 assistantMessage: placeholder,
@@ -1231,7 +1222,7 @@ public enum AgentLoop {
                 turnToolState: turnToolState,
                 emitMessageEvents: false,
                 emit: emit
-            ).message
+            )
         }
 
         if context.tools.contains(where: { $0.name == call.name }) {
@@ -1255,67 +1246,17 @@ public enum AgentLoop {
                     turnToolState: turnToolState,
                     emitMessageEvents: false,
                     emit: emit
-                ).message
+                )
             case .prepared(let prepared):
-                var executionCancellation = cancellation
-                var singleInTurnCancellation: CancellationHandle?
-                var singleInTurnParentRegistration: CancellationRegistration?
-                if isSingleInTurnTool(prepared.tool) {
-                    let scopedCancellation = CancellationHandle()
-                    let parentRegistration = cancellation?.onCancel { reason in
-                        scopedCancellation.cancel(reason: reason ?? "aborted")
-                    }
-                    guard turnToolState.reserveCursorSingleInTurn(
-                        toolName: prepared.tool.name,
-                        callId: call.id,
-                        cancellation: scopedCancellation
-                    ) else {
-                        parentRegistration?.cancel()
-                        return await finalize(
-                            call: call,
-                            assistantMessage: placeholder,
-                            args: prepared.args,
-                            context: context,
-                            outcome: ExecutedOutcome(
-                                result: singleInTurnError(for: prepared.tool),
-                                isError: true
-                            ),
-                            config: config,
-                            cancellation: cancellation,
-                            turnToolState: turnToolState,
-                            emitMessageEvents: false,
-                            emit: emit
-                        ).message
-                    }
-                    executionCancellation = scopedCancellation
-                    singleInTurnCancellation = scopedCancellation
-                    singleInTurnParentRegistration = parentRegistration
-                }
                 let concurrency = prepared.tool.executionPolicy.concurrency
                 await turnToolState.acquireCursorSlot(concurrency)
-                let executed: ExecutedOutcome
-                if executionCancellation?.reason == singleInTurnCancellationReason {
-                    executed = ExecutedOutcome(
-                        result: singleInTurnError(for: prepared.tool),
-                        isError: true
-                    )
-                } else {
-                    executed = await executePrepared(
-                        prepared,
-                        cancellation: executionCancellation,
-                        config: config,
-                        emit: emit
-                    )
-                }
+                let executed = await executePrepared(
+                    prepared,
+                    cancellation: cancellation,
+                    config: config,
+                    emit: emit
+                )
                 await turnToolState.releaseCursorSlot(concurrency)
-                if let singleInTurnCancellation {
-                    turnToolState.finishCursorSingleInTurn(
-                        toolName: prepared.tool.name,
-                        callId: call.id,
-                        cancellation: singleInTurnCancellation
-                    )
-                }
-                singleInTurnParentRegistration?.cancel()
                 return await finalize(
                     call: call,
                     assistantMessage: placeholder,
@@ -1327,7 +1268,7 @@ public enum AgentLoop {
                     turnToolState: turnToolState,
                     emitMessageEvents: false,
                     emit: emit
-                ).message
+                )
             }
         }
 
@@ -1430,7 +1371,7 @@ public enum AgentLoop {
             turnToolState: turnToolState,
             emitMessageEvents: false,
             emit: emit
-        ).message
+        )
     }
 
     /// Built-in `write` (`{path, content}`) and `delete` (`{path}`) used only
@@ -1491,17 +1432,8 @@ public enum AgentLoop {
         let originalIndex: Int
         let call: ToolCall
         let policy: ToolExecutionPolicy
+        let isBackgroundTaskPoll: Bool
         let precomputedRejection: AgentToolResult?
-    }
-
-    private enum ExecutionWave: Sendable {
-        case exclusive(ScheduledToolCall)
-        case concurrent([ScheduledToolCall])
-    }
-
-    private struct FinalizedToolOutcome: Sendable {
-        let message: ToolResultMessage
-        let interruptsDeferred: Bool
     }
 
     private static func executeToolCalls(
@@ -1532,172 +1464,163 @@ public enum AgentLoop {
             return Set(toolCalls.map(\.id))
         }()
 
-        // Prepare `.singleInTurn` tools up front so schema validation errors
-        // and `beforeToolCall` blocks report their real reason rather than
-        // counting toward the per-turn multiplicity limit. Other tools prepare
-        // just-in-time as their wave/lane starts.
-        var preparedSingleInTurnCalls: [String: ToolPreparation] = [:]
-        var validSingleInTurnByTool: [String: [String]] = [:]
-        var singleInTurnToolsByName: [String: AgentTool] = [:]
-        for call in toolCalls {
-            guard !duplicateCallIds.contains(call.id) else { continue }
-            guard !rejectedTerminalCallIds.contains(call.id) else { continue }
-            guard let tool = currentContext.tools.first(where: { $0.name == call.name }),
-                  isSingleInTurnTool(tool) else { continue }
-            singleInTurnToolsByName[tool.name] = tool
-            let preparation = await prepareToolCall(
-                context: currentContext,
-                assistantMessage: assistantMessage,
-                toolCall: call,
-                config: config,
-                cancellation: cancellation
-            )
-            preparedSingleInTurnCalls[call.id] = preparation
-            if case .prepared = preparation {
-                validSingleInTurnByTool[tool.name, default: []].append(call.id)
-            }
-        }
-        var rejectedSingleInTurnResults: [String: AgentToolResult] = [:]
-        for (toolName, callIds) in validSingleInTurnByTool {
-            let rejectedIds = turnToolState.rejectedNormalSingleInTurnCallIds(
-                toolName: toolName,
-                callIds: callIds
-            )
-            guard !rejectedIds.isEmpty, let tool = singleInTurnToolsByName[toolName] else { continue }
-            let error = singleInTurnError(for: tool)
-            for id in rejectedIds {
-                rejectedSingleInTurnResults[id] = error
-            }
-        }
-
-        // Partition into normal vs deferred (`.afterOthers`) phases while
-        // keeping each call's original index so results publish in original
-        // emission order within each phase, and completed normal tool results
-        // emit/persist immediately before deferred calls (e.g. `task_poll`)
-        // begin waiting.
-        var normalCalls: [ScheduledToolCall] = []
-        var afterOthersCalls: [ScheduledToolCall] = []
+        // Never reorder calls out of model emission order. Each call declares
+        // only its FIFO lock lane (`.parallel` or `.serial(lane:)`).
+        var scheduledCalls: [ScheduledToolCall] = []
+        scheduledCalls.reserveCapacity(toolCalls.count)
         for (index, call) in toolCalls.enumerated() {
             let rejection: AgentToolResult?
             if rejectedTerminalCallIds.contains(call.id) {
                 rejection = terminalToolBatchError(toolName: config.terminalToolName ?? call.name)
             } else if duplicateCallIds.contains(call.id) {
                 rejection = duplicateToolCallIdError(call.id)
-            } else if let multiplicityError = rejectedSingleInTurnResults[call.id] {
-                rejection = multiplicityError
             } else {
                 rejection = nil
             }
             if let rejection {
-                // Pre-rejected calls never block or defer valid siblings.
-                normalCalls.append(ScheduledToolCall(
+                scheduledCalls.append(ScheduledToolCall(
                     originalIndex: index,
                     call: call,
                     policy: .default,
+                    isBackgroundTaskPoll: false,
                     precomputedRejection: rejection
                 ))
                 continue
             }
-            let policy = currentContext.tools.first(where: { $0.name == call.name })?
-                .executionPolicy ?? .default
-            let entry = ScheduledToolCall(
+            let tool = currentContext.tools.first(where: { $0.name == call.name })
+            scheduledCalls.append(ScheduledToolCall(
                 originalIndex: index,
                 call: call,
-                policy: policy,
+                policy: tool?.executionPolicy ?? .default,
+                isBackgroundTaskPoll: tool?.isBackgroundTaskPollTool ?? false,
                 precomputedRejection: nil
-            )
-            switch policy.phase {
-            case .normal:
-                normalCalls.append(entry)
-            case .afterOthers:
-                afterOthersCalls.append(entry)
-            }
+            ))
         }
+
+        // Runtime wait-primitive wake channel for `task_poll`: if any sibling
+        // tool in the same batch returns an error or a held draft, wake any
+        // waiting `task_poll` promptly instead of blocking until timeout.
+        let pollWakeHandle = CancellationHandle()
+        let pollParentRegistration = cancellation?.onCancel { reason in
+            pollWakeHandle.cancel(reason: reason ?? "aborted")
+        }
+        defer { pollParentRegistration?.cancel() }
 
         let emitInlinePerCall = (mode == .sequential)
-        var publishedResults: [ToolResultMessage] = []
-        publishedResults.reserveCapacity(toolCalls.count)
-
-        let normalResults = await executePhase(
-            entries: normalCalls,
-            mode: mode,
-            currentContext: currentContext,
-            assistantMessage: assistantMessage,
-            config: config,
-            cancellation: cancellation,
-            preparedSingleInTurnCalls: preparedSingleInTurnCalls,
-            skipBecauseEarlierInterrupted: false,
-            emitMessageEvents: emitInlinePerCall,
-            turnToolState: turnToolState,
-            emit: emit
-        )
-        let sortedNormal = normalResults.sorted { $0.0 < $1.0 }
-        var normalInterrupted = false
-        for (_, outcome) in sortedNormal {
-            if outcome.interruptsDeferred {
-                normalInterrupted = true
+        let results: [(Int, ToolResultMessage)]
+        switch mode {
+        case .sequential:
+            var out: [(Int, ToolResultMessage)] = []
+            out.reserveCapacity(scheduledCalls.count)
+            for entry in scheduledCalls {
+                let message = await runScheduledCall(
+                    entry,
+                    currentContext: currentContext,
+                    assistantMessage: assistantMessage,
+                    config: config,
+                    cancellation: cancellation,
+                    pollWakeHandle: pollWakeHandle,
+                    emitMessageEvents: emitInlinePerCall,
+                    turnToolState: turnToolState,
+                    emit: emit
+                )
+                out.append((entry.originalIndex, message))
             }
-            if !emitInlinePerCall {
-                await emit(.messageStart(message: .toolResult(outcome.message)))
-                await emit(.messageEnd(message: .toolResult(outcome.message)))
-            }
-            publishedResults.append(outcome.message)
-        }
+            results = out
 
-        if !afterOthersCalls.isEmpty {
-            let deferredResults = await executePhase(
-                entries: afterOthersCalls,
-                mode: mode,
-                currentContext: currentContext,
-                assistantMessage: assistantMessage,
-                config: config,
-                cancellation: cancellation,
-                preparedSingleInTurnCalls: preparedSingleInTurnCalls,
-                skipBecauseEarlierInterrupted: normalInterrupted,
-                emitMessageEvents: emitInlinePerCall,
-                turnToolState: turnToolState,
-                emit: emit
-            )
-            let sortedDeferred = deferredResults.sorted { $0.0 < $1.0 }
-            for (_, outcome) in sortedDeferred {
-                if !emitInlinePerCall {
-                    await emit(.messageStart(message: .toolResult(outcome.message)))
-                    await emit(.messageEnd(message: .toolResult(outcome.message)))
+        case .parallel:
+            // Group calls sharing a `.serial(lane:)` into one FIFO chain per
+            // lane (strictly preserving model emission order within each lane)
+            // while running `.parallel` calls and distinct lanes concurrently.
+            var laneBuckets: [String: [ScheduledToolCall]] = [:]
+            var laneOrder: [String] = []
+            var parallelSingles: [ScheduledToolCall] = []
+            for entry in scheduledCalls {
+                switch entry.policy.concurrency {
+                case .serial(let lane):
+                    if laneBuckets[lane] == nil {
+                        laneOrder.append(lane)
+                    }
+                    laneBuckets[lane, default: []].append(entry)
+                case .parallel:
+                    parallelSingles.append(entry)
                 }
-                publishedResults.append(outcome.message)
             }
+
+            var tasks: [Task<[(Int, ToolResultMessage)], Never>] = []
+            tasks.reserveCapacity(parallelSingles.count + laneOrder.count)
+
+            for entry in parallelSingles {
+                tasks.append(Task.detached {
+                    let message = await runScheduledCall(
+                        entry,
+                        currentContext: currentContext,
+                        assistantMessage: assistantMessage,
+                        config: config,
+                        cancellation: cancellation,
+                        pollWakeHandle: pollWakeHandle,
+                        emitMessageEvents: false,
+                        turnToolState: turnToolState,
+                        emit: emit
+                    )
+                    return [(entry.originalIndex, message)]
+                })
+            }
+
+            for lane in laneOrder {
+                let laneEntries = laneBuckets[lane] ?? []
+                tasks.append(Task.detached {
+                    var laneOut: [(Int, ToolResultMessage)] = []
+                    laneOut.reserveCapacity(laneEntries.count)
+                    for entry in laneEntries {
+                        let message = await runScheduledCall(
+                            entry,
+                            currentContext: currentContext,
+                            assistantMessage: assistantMessage,
+                            config: config,
+                            cancellation: cancellation,
+                            pollWakeHandle: pollWakeHandle,
+                            emitMessageEvents: false,
+                            turnToolState: turnToolState,
+                            emit: emit
+                        )
+                        laneOut.append((entry.originalIndex, message))
+                    }
+                    return laneOut
+                })
+            }
+
+            var out: [(Int, ToolResultMessage)] = []
+            out.reserveCapacity(scheduledCalls.count)
+            for task in tasks {
+                out.append(contentsOf: await task.value)
+            }
+            results = out
         }
 
+        let sorted = results.sorted { $0.0 < $1.0 }
+        var publishedResults: [ToolResultMessage] = []
+        publishedResults.reserveCapacity(sorted.count)
+        for (_, message) in sorted {
+            if !emitInlinePerCall {
+                await emit(.messageStart(message: .toolResult(message)))
+                await emit(.messageEnd(message: .toolResult(message)))
+            }
+            publishedResults.append(message)
+        }
         return publishedResults
     }
 
-    private static func isSingleInTurnTool(_ tool: AgentTool) -> Bool {
-        if case .singleInTurn = tool.executionPolicy.multiplicity {
+    private static func shouldWakeBackgroundPoll(for message: ToolResultMessage) -> Bool {
+        if message.isError { return true }
+        guard case .object(let details)? = message.details else { return false }
+        if case .bool(true)? = details["held"] { return true }
+        if case .bool(true)? = details["isHeld"] { return true }
+        if case .string(let status)? = details["status"],
+           status == "held" || status == "invalid" {
             return true
         }
         return false
-    }
-
-    private static func singleInTurnError(for tool: AgentTool) -> AgentToolResult {
-        if case .singleInTurn(let customMessage) = tool.executionPolicy.multiplicity,
-           let customMessage, !customMessage.isEmpty {
-            return errorToolResult(customMessage)
-        }
-        return errorToolResult(
-            "Multiple \(tool.name) calls in one turn are rejected; issue at most one \(tool.name) call per turn."
-        )
-    }
-
-    private static func skippedDeferredToolResult(toolName: String) -> AgentToolResult {
-        AgentToolResult(
-            content: [.text(TextContent(
-                text: "Skipped \(toolName) without waiting because an earlier tool call in this turn failed or requires immediate attention. Handle that result first, then call \(toolName) again if still needed."
-            ))],
-            details: .object([
-                "skipped": .bool(true),
-                "reason": .string("earlier_interruption"),
-            ])
-        )
     }
 
     private static func terminalToolBatchError(toolName: String) -> AgentToolResult {
@@ -1720,179 +1643,23 @@ public enum AgentLoop {
         )
     }
 
-    private static func partitionIntoWaves(_ entries: [ScheduledToolCall]) -> [ExecutionWave] {
-        var waves: [ExecutionWave] = []
-        var concurrentBuffer: [ScheduledToolCall] = []
-        for entry in entries {
-            if case .exclusive = entry.policy.concurrency {
-                if !concurrentBuffer.isEmpty {
-                    waves.append(.concurrent(concurrentBuffer))
-                    concurrentBuffer.removeAll(keepingCapacity: true)
-                }
-                waves.append(.exclusive(entry))
-            } else {
-                concurrentBuffer.append(entry)
-            }
-        }
-        if !concurrentBuffer.isEmpty {
-            waves.append(.concurrent(concurrentBuffer))
-        }
-        return waves
-    }
-
-    private static func executePhase(
-        entries: [ScheduledToolCall],
-        mode: ToolExecutionMode,
-        currentContext: AgentContext,
-        assistantMessage: AssistantMessage,
-        config: AgentLoopConfig,
-        cancellation: CancellationHandle?,
-        preparedSingleInTurnCalls: [String: ToolPreparation],
-        skipBecauseEarlierInterrupted: Bool,
-        emitMessageEvents: Bool,
-        turnToolState: TurnToolExecutionState,
-        emit: @escaping AgentEventSink
-    ) async -> [(Int, FinalizedToolOutcome)] {
-        guard !entries.isEmpty else { return [] }
-        switch mode {
-        case .sequential:
-            var out: [(Int, FinalizedToolOutcome)] = []
-            out.reserveCapacity(entries.count)
-            for entry in entries {
-                let outcome = await runScheduledCall(
-                    entry,
-                    currentContext: currentContext,
-                    assistantMessage: assistantMessage,
-                    config: config,
-                    cancellation: cancellation,
-                    preparedSingleInTurnCalls: preparedSingleInTurnCalls,
-                    skipBecauseEarlierInterrupted: skipBecauseEarlierInterrupted,
-                    emitMessageEvents: emitMessageEvents,
-                    turnToolState: turnToolState,
-                    emit: emit
-                )
-                out.append((entry.originalIndex, outcome))
-            }
-            return out
-
-        case .parallel:
-            var out: [(Int, FinalizedToolOutcome)] = []
-            out.reserveCapacity(entries.count)
-            for wave in partitionIntoWaves(entries) {
-                switch wave {
-                case .exclusive(let entry):
-                    let outcome = await runScheduledCall(
-                        entry,
-                        currentContext: currentContext,
-                        assistantMessage: assistantMessage,
-                        config: config,
-                        cancellation: cancellation,
-                        preparedSingleInTurnCalls: preparedSingleInTurnCalls,
-                        skipBecauseEarlierInterrupted: skipBecauseEarlierInterrupted,
-                        emitMessageEvents: false,
-                        turnToolState: turnToolState,
-                        emit: emit
-                    )
-                    out.append((entry.originalIndex, outcome))
-
-                case .concurrent(let waveEntries):
-                    // Group calls that share a `.serial(lane:)` into one FIFO
-                    // chain per lane while running `.parallel` calls and
-                    // distinct lanes concurrently.
-                    var laneBuckets: [String: [ScheduledToolCall]] = [:]
-                    var laneOrder: [String] = []
-                    var parallelSingles: [ScheduledToolCall] = []
-                    for entry in waveEntries {
-                        switch entry.policy.concurrency {
-                        case .serial(let lane):
-                            if laneBuckets[lane] == nil {
-                                laneOrder.append(lane)
-                            }
-                            laneBuckets[lane, default: []].append(entry)
-                        case .parallel, .exclusive:
-                            parallelSingles.append(entry)
-                        }
-                    }
-
-                    var waveTasks: [Task<[(Int, FinalizedToolOutcome)], Never>] = []
-                    waveTasks.reserveCapacity(parallelSingles.count + laneOrder.count)
-
-                    for entry in parallelSingles {
-                        waveTasks.append(Task.detached {
-                            let outcome = await runScheduledCall(
-                                entry,
-                                currentContext: currentContext,
-                                assistantMessage: assistantMessage,
-                                config: config,
-                                cancellation: cancellation,
-                                preparedSingleInTurnCalls: preparedSingleInTurnCalls,
-                                skipBecauseEarlierInterrupted: skipBecauseEarlierInterrupted,
-                                emitMessageEvents: false,
-                                turnToolState: turnToolState,
-                                emit: emit
-                            )
-                            return [(entry.originalIndex, outcome)]
-                        })
-                    }
-
-                    for lane in laneOrder {
-                        let laneEntries = laneBuckets[lane] ?? []
-                        waveTasks.append(Task.detached {
-                            var laneOut: [(Int, FinalizedToolOutcome)] = []
-                            laneOut.reserveCapacity(laneEntries.count)
-                            for entry in laneEntries {
-                                let outcome = await runScheduledCall(
-                                    entry,
-                                    currentContext: currentContext,
-                                    assistantMessage: assistantMessage,
-                                    config: config,
-                                    cancellation: cancellation,
-                                    preparedSingleInTurnCalls: preparedSingleInTurnCalls,
-                                    skipBecauseEarlierInterrupted: skipBecauseEarlierInterrupted,
-                                    emitMessageEvents: false,
-                                    turnToolState: turnToolState,
-                                    emit: emit
-                                )
-                                laneOut.append((entry.originalIndex, outcome))
-                            }
-                            return laneOut
-                        })
-                    }
-
-                    for task in waveTasks {
-                        out.append(contentsOf: await task.value)
-                    }
-                }
-            }
-            return out
-        }
-    }
-
     private static func runScheduledCall(
         _ entry: ScheduledToolCall,
         currentContext: AgentContext,
         assistantMessage: AssistantMessage,
         config: AgentLoopConfig,
         cancellation: CancellationHandle?,
-        preparedSingleInTurnCalls: [String: ToolPreparation],
-        skipBecauseEarlierInterrupted: Bool,
+        pollWakeHandle: CancellationHandle,
         emitMessageEvents: Bool,
         turnToolState: TurnToolExecutionState,
         emit: @escaping AgentEventSink
-    ) async -> FinalizedToolOutcome {
+    ) async -> ToolResultMessage {
         let call = entry.call
         await emit(.toolExecutionStart(toolCallId: call.id, toolName: call.name, args: call.arguments))
 
         let prep: ToolPreparation
         if let rejection = entry.precomputedRejection {
             prep = .immediate(rejection, true)
-        } else if case .immediate = preparedSingleInTurnCalls[call.id] {
-            prep = preparedSingleInTurnCalls[call.id]!
-        } else if skipBecauseEarlierInterrupted,
-                  entry.policy.onEarlierInterruption == .skip {
-            prep = .immediate(skippedDeferredToolResult(toolName: call.name), false)
-        } else if let prepared = preparedSingleInTurnCalls[call.id] {
-            prep = prepared
         } else {
             prep = await prepareToolCall(
                 context: currentContext,
@@ -1903,9 +1670,11 @@ public enum AgentLoop {
             )
         }
 
+        let effectiveCancellation = entry.isBackgroundTaskPoll ? pollWakeHandle : cancellation
+        let message: ToolResultMessage
         switch prep {
         case .immediate(let result, let isError):
-            return await finalize(
+            message = await finalize(
                 call: call,
                 assistantMessage: assistantMessage,
                 args: call.arguments,
@@ -1920,11 +1689,11 @@ public enum AgentLoop {
         case .prepared(let prepared):
             let executed = await executePrepared(
                 prepared,
-                cancellation: cancellation,
+                cancellation: effectiveCancellation,
                 config: config,
                 emit: emit
             )
-            return await finalize(
+            message = await finalize(
                 call: call,
                 assistantMessage: assistantMessage,
                 args: prepared.args,
@@ -1937,6 +1706,10 @@ public enum AgentLoop {
                 emit: emit
             )
         }
+        if !entry.isBackgroundTaskPoll, shouldWakeBackgroundPoll(for: message) {
+            pollWakeHandle.cancel(reason: siblingInterruptedPollReason)
+        }
+        return message
     }
 
     // MARK: - Tool execution helpers
@@ -2101,9 +1874,6 @@ public enum AgentLoop {
             return ExecutedOutcome(result: result, isError: false)
         } catch {
             await emitBox.waitForPending()
-            if effectiveCancellation?.reason == singleInTurnCancellationReason {
-                return ExecutedOutcome(result: singleInTurnError(for: prepared.tool), isError: true)
-            }
             let message: String
             if error is CancellationError || (error as? CodingToolError) == .aborted {
                 message = "aborted by user"
@@ -2135,7 +1905,7 @@ public enum AgentLoop {
         turnToolState: TurnToolExecutionState,
         emitMessageEvents: Bool = true,
         emit: @escaping AgentEventSink
-    ) async -> FinalizedToolOutcome {
+    ) async -> ToolResultMessage {
         var final = outcome.result
         var isError = outcome.isError
 
@@ -2152,9 +1922,6 @@ public enum AgentLoop {
                 if let content = override.content { final.content = content }
                 if let details = override.details { final.details = details }
                 if let errFlag = override.isError { isError = errFlag }
-                if let interrupts = override.interruptsDeferredTools {
-                    final.interruptsDeferredTools = interrupts
-                }
             }
         }
 
@@ -2181,10 +1948,7 @@ public enum AgentLoop {
             await emit(.messageStart(message: .toolResult(message)))
             await emit(.messageEnd(message: .toolResult(message)))
         }
-        return FinalizedToolOutcome(
-            message: message,
-            interruptsDeferred: isError || final.interruptsDeferredTools
-        )
+        return message
     }
 
     private static func errorToolResult(
@@ -2389,16 +2153,11 @@ private final class CursorInlineExecutionAttempt: @unchecked Sendable {
     }
 }
 
-/// Per-assistant-turn coordination for single-in-turn tools, Cursor inline
-/// concurrency preferences, and side-channel result delivery. Cursor may
-/// execute tools concurrently while its assistant message is still streaming,
-/// so this state is shared by both inline and normal paths.
+/// Per-assistant-turn state for Cursor inline call deduplication, FIFO
+/// concurrency locks, and side-channel retention leases.
 private final class TurnToolExecutionState: Sendable {
     private struct State {
-        var seenSingleInTurnTools: Set<String> = []
-        var activeSingleInTurnCursorCalls: [String: (callId: String, cancellation: CancellationHandle)] = [:]
         var cursorCallIds: Set<String> = []
-        var duplicateCursorCallIds: Set<String> = []
         var leases: [String: AgentToolRetentionLease] = [:]
     }
 
@@ -2411,11 +2170,7 @@ private final class TurnToolExecutionState: Sendable {
 
     func reserveCursorCallId(_ callId: String) -> Bool {
         state.withLockedValue { state in
-            guard state.cursorCallIds.insert(callId).inserted else {
-                state.duplicateCursorCallIds.insert(callId)
-                return false
-            }
-            return true
+            state.cursorCallIds.insert(callId).inserted
         }
     }
 
@@ -2429,78 +2184,6 @@ private final class TurnToolExecutionState: Sendable {
 
     func releaseCursorSlot(_ concurrency: ToolExecutionPolicy.Concurrency) async {
         await cursorConcurrencyGate.release(concurrency)
-    }
-
-    func cancelActiveCursorSingleInTurn(matching callId: String) {
-        let cancellations: [CancellationHandle] = state.withLockedValue { state in
-            state.activeSingleInTurnCursorCalls.values.compactMap { entry in
-                entry.callId == callId ? entry.cancellation : nil
-            }
-        }
-        for cancellation in cancellations {
-            cancellation.cancel(reason: singleInTurnCancellationReason)
-        }
-    }
-
-    func reserveCursorSingleInTurn(
-        toolName: String,
-        callId: String,
-        cancellation: CancellationHandle
-    ) -> Bool {
-        var activeToCancel: CancellationHandle?
-        let accepted: Bool = state.withLockedValue { state in
-            guard !state.duplicateCursorCallIds.contains(callId) else {
-                activeToCancel = state.activeSingleInTurnCursorCalls[toolName]?.cancellation
-                return false
-            }
-            guard !state.seenSingleInTurnTools.contains(toolName) else {
-                activeToCancel = state.activeSingleInTurnCursorCalls[toolName]?.cancellation
-                return false
-            }
-            state.seenSingleInTurnTools.insert(toolName)
-            state.activeSingleInTurnCursorCalls[toolName] = (callId, cancellation)
-            return true
-        }
-        // A later Cursor inline call to the same single-in-turn tool must not
-        // merely fail itself while the first one keeps the provider stream
-        // open. Cancel the first outside the lock so cancellation listeners
-        // can safely re-enter loop state.
-        activeToCancel?.cancel(reason: singleInTurnCancellationReason)
-        return accepted
-    }
-
-    func finishCursorSingleInTurn(
-        toolName: String,
-        callId: String,
-        cancellation: CancellationHandle
-    ) {
-        state.withLockedValue { state in
-            guard state.activeSingleInTurnCursorCalls[toolName]?.callId == callId,
-                  state.activeSingleInTurnCursorCalls[toolName]?.cancellation === cancellation else {
-                return
-            }
-            state.activeSingleInTurnCursorCalls.removeValue(forKey: toolName)
-        }
-    }
-
-    func rejectedNormalSingleInTurnCallIds(toolName: String, callIds: [String]) -> Set<String> {
-        let ids = Set(callIds)
-        guard !ids.isEmpty else { return [] }
-        return state.withLockedValue { state in
-            if state.seenSingleInTurnTools.contains(toolName) || ids.count > 1 {
-                state.seenSingleInTurnTools.insert(toolName)
-                return ids
-            }
-            state.seenSingleInTurnTools.insert(toolName)
-            return []
-        }
-    }
-
-    func resetPollGateForRetry() {
-        state.withLockedValue { state in
-            state.seenSingleInTurnTools.removeAll()
-            state.activeSingleInTurnCursorCalls.removeAll()
-        }
     }
 
     func trackLease(_ lease: AgentToolRetentionLease, for toolCallId: String) {
@@ -2530,112 +2213,36 @@ private final class TurnToolExecutionState: Sendable {
     }
 }
 
-/// Turn-scoped FIFO concurrency gate for Cursor's online inline tool bridge.
-/// Serializes calls on the same static lane and enforces `.exclusive` barriers
-/// without blocking unrelated parallel calls.
+/// FIFO concurrency gate for Cursor's online inline tool bridge.
+/// Serializes calls on the same static lane in exact invocation order without
+/// blocking unrelated lanes or `.parallel` calls.
 private actor CursorConcurrencyGate {
-    private enum RequestKind {
-        case parallel
-        case serial(String)
-        case exclusive
-    }
-
-    private struct Waiter {
-        let kind: RequestKind
-        let continuation: CheckedContinuation<Void, Never>
-    }
-
-    private var activeParallelCount = 0
     private var activeLanes: Set<String> = []
-    private var exclusiveActive = false
-    private var waiters: [Waiter] = []
+    private var laneWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
 
     func acquire(_ concurrency: ToolExecutionPolicy.Concurrency) async {
-        let kind = requestKind(concurrency)
-        if waiters.isEmpty, canStart(kind) {
-            markStarted(kind)
+        guard case .serial(let lane) = concurrency else { return }
+        if !activeLanes.contains(lane) {
+            activeLanes.insert(lane)
             return
         }
         await withCheckedContinuation { continuation in
-            waiters.append(Waiter(kind: kind, continuation: continuation))
-            drainWaiters()
+            laneWaiters[lane, default: []].append(continuation)
         }
     }
 
     func release(_ concurrency: ToolExecutionPolicy.Concurrency) {
-        switch concurrency {
-        case .parallel:
-            activeParallelCount = max(0, activeParallelCount - 1)
-        case .serial(let lane):
-            activeLanes.remove(lane)
-        case .exclusive:
-            exclusiveActive = false
-        }
-        drainWaiters()
-    }
-
-    private func requestKind(_ concurrency: ToolExecutionPolicy.Concurrency) -> RequestKind {
-        switch concurrency {
-        case .parallel: .parallel
-        case .serial(let lane): .serial(lane)
-        case .exclusive: .exclusive
-        }
-    }
-
-    private func canStart(_ kind: RequestKind) -> Bool {
-        guard !exclusiveActive else { return false }
-        switch kind {
-        case .parallel:
-            return true
-        case .serial(let lane):
-            return !activeLanes.contains(lane)
-        case .exclusive:
-            return activeParallelCount == 0 && activeLanes.isEmpty
-        }
-    }
-
-    private func markStarted(_ kind: RequestKind) {
-        switch kind {
-        case .parallel:
-            activeParallelCount += 1
-        case .serial(let lane):
-            activeLanes.insert(lane)
-        case .exclusive:
-            exclusiveActive = true
-        }
-    }
-
-    private func drainWaiters() {
-        var blockedLanes: Set<String> = []
-        var index = 0
-        while index < waiters.count {
-            let waiter = waiters[index]
-            switch waiter.kind {
-            case .exclusive:
-                if canStart(.exclusive), index == 0 {
-                    markStarted(.exclusive)
-                    let entry = waiters.remove(at: index)
-                    entry.continuation.resume()
-                }
-                return
-            case .parallel:
-                if canStart(.parallel) {
-                    markStarted(.parallel)
-                    let entry = waiters.remove(at: index)
-                    entry.continuation.resume()
-                    continue
-                }
-                return
-            case .serial(let lane):
-                if !blockedLanes.contains(lane), canStart(.serial(lane)) {
-                    markStarted(.serial(lane))
-                    let entry = waiters.remove(at: index)
-                    entry.continuation.resume()
-                    continue
-                }
-                blockedLanes.insert(lane)
-                index += 1
+        guard case .serial(let lane) = concurrency else { return }
+        if var queue = laneWaiters[lane], !queue.isEmpty {
+            let next = queue.removeFirst()
+            if queue.isEmpty {
+                laneWaiters.removeValue(forKey: lane)
+            } else {
+                laneWaiters[lane] = queue
             }
+            next.resume()
+        } else {
+            activeLanes.remove(lane)
         }
     }
 }

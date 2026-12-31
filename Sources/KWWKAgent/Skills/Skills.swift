@@ -558,38 +558,64 @@ public enum Skills {
         return value
     }
 
-    /// Build the `<available_skills>` XML block exposing only name +
-    /// description + location for each visible skill (progressive disclosure).
-    /// Skills with `disableModelInvocation == true` are omitted. Returns an
-    /// empty string when there are no visible skills.
+    /// Build a compact `<available_skills>` block exposing only name +
+    /// description + resolvable location for each visible skill (progressive
+    /// disclosure). Skills stored under `<root>/<name>/SKILL.md` are grouped
+    /// by `<root>` so repeated path prefixes and per-skill XML tags do not
+    /// bloat the system prompt. Skills with `disableModelInvocation == true`
+    /// are omitted. Returns an empty string when there are no visible skills.
     public static func availableSkillsBlock(_ skills: [Skill]) -> String {
         let visible = skills.filter { !$0.disableModelInvocation }
         guard !visible.isEmpty else { return "" }
 
+        var groupOrder: [String] = []
+        var grouped: [String: [Skill]] = [:]
+        var standalone: [Skill] = []
+
+        for skill in visible {
+            if let root = standardSkillRoot(for: skill) {
+                if grouped[root] == nil {
+                    groupOrder.append(root)
+                }
+                grouped[root, default: []].append(skill)
+            } else {
+                standalone.append(skill)
+            }
+        }
+
         var lines: [String] = [
-            "The following skills provide specialized instructions for specific tasks.",
-            "Read the full skill file when the task matches its description.",
-            "When a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.",
-            "",
+            "Read the matching skill file when a task fits its description; resolve relative paths inside a skill against its directory.",
             "<available_skills>",
         ]
-        for skill in visible {
-            lines.append("  <skill>")
-            lines.append("    <name>\(escapeXml(skill.name))</name>")
-            lines.append("    <description>\(escapeXml(skill.description))</description>")
-            lines.append("    <location>\(escapeXml(skill.path))</location>")
-            lines.append("  </skill>")
+        for root in groupOrder {
+            lines.append("# \(sanitizeInline(root))/<name>/SKILL.md")
+            for skill in grouped[root] ?? [] {
+                lines.append("- \(sanitizeInline(skill.name)): \(sanitizeInline(skill.description))")
+            }
+        }
+        for skill in standalone {
+            lines.append("- \(sanitizeInline(skill.name)) (\(sanitizeInline(skill.path))): \(sanitizeInline(skill.description))")
         }
         lines.append("</available_skills>")
         return lines.joined(separator: "\n")
     }
 
-    private static func escapeXml(_ value: String) -> String {
+    private static func standardSkillRoot(for skill: Skill) -> String? {
+        let nsPath = skill.path as NSString
+        guard nsPath.lastPathComponent == "SKILL.md" else { return nil }
+        let skillDir = nsPath.deletingLastPathComponent as NSString
+        guard skillDir.lastPathComponent == skill.name else { return nil }
+        let root = skillDir.deletingLastPathComponent
+        guard !root.isEmpty, root != "/" else { return nil }
+        return root
+    }
+
+    private static func sanitizeInline(_ value: String) -> String {
         value
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-            .replacingOccurrences(of: "'", with: "&apos;")
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "<available_skills>", with: "&lt;available_skills&gt;")
+            .replacingOccurrences(of: "</available_skills>", with: "&lt;/available_skills&gt;")
     }
 }

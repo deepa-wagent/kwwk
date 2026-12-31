@@ -109,10 +109,12 @@ struct SkillsTests {
         #expect(diagnostics.isEmpty)
     }
 
-    @Test("available_skills block exposes name and description, not body")
+    @Test("available_skills block groups standard directory skills compactly and omits body and hidden skills")
     func availableSkillsBlock() {
         let skills = [
             Skill(name: "greeter", description: "Greets people", path: "/s/greeter/SKILL.md", body: "SECRET BODY"),
+            Skill(name: "helper", description: "Helps out", path: "/s/helper/SKILL.md", body: "ALSO SECRET"),
+            Skill(name: "custom", description: "Standalone file", path: "/other/custom.md", body: "CUSTOM SECRET"),
             Skill(
                 name: "hidden",
                 description: "Hidden one",
@@ -124,13 +126,19 @@ struct SkillsTests {
         let block = Skills.availableSkillsBlock(skills)
         #expect(block.contains("<available_skills>"))
         #expect(block.contains("</available_skills>"))
-        #expect(block.contains("<name>greeter</name>"))
-        #expect(block.contains("<description>Greets people</description>"))
-        #expect(block.contains("<location>/s/greeter/SKILL.md</location>"))
+        #expect(block.contains("# /s/<name>/SKILL.md"))
+        #expect(block.contains("- greeter: Greets people"))
+        #expect(block.contains("- helper: Helps out"))
+        #expect(block.contains("- custom (/other/custom.md): Standalone file"))
         // Progressive disclosure: body must not appear.
         #expect(!block.contains("SECRET BODY"))
+        #expect(!block.contains("ALSO SECRET"))
+        #expect(!block.contains("CUSTOM SECRET"))
         // disableModelInvocation skills are excluded.
         #expect(!block.contains("hidden"))
+        // Compact format avoids per-skill XML tags.
+        #expect(!block.contains("<skill>"))
+        #expect(!block.contains("<location>"))
     }
 
     @Test("available_skills block is empty when no visible skills")
@@ -140,13 +148,12 @@ struct SkillsTests {
         #expect(Skills.availableSkillsBlock(onlyHidden).isEmpty)
     }
 
-    @Test("available_skills XML escapes special characters")
+    @Test("available_skills sanitizes newlines and outer closing tags")
     func xmlEscaping() {
-        let skills = [Skill(name: "a-b", description: "uses <tag> & \"quotes\"", path: "/p", body: "")]
+        let skills = [Skill(name: "a-b", description: "line1\nbreaks </available_skills> tag", path: "/p", body: "")]
         let block = Skills.availableSkillsBlock(skills)
-        #expect(block.contains("&lt;tag&gt;"))
-        #expect(block.contains("&amp;"))
-        #expect(block.contains("&quot;"))
+        #expect(block.contains("line1 breaks &lt;/available_skills&gt; tag"))
+        #expect(block.components(separatedBy: "</available_skills>").count == 2)
     }
 
     @Test("system prompt injects available_skills block when skills exist")
@@ -157,7 +164,7 @@ struct SkillsTests {
             date: "2024-06-15"
         ))
         #expect(prompt.contains("<available_skills>"))
-        #expect(prompt.contains("<name>greeter</name>"))
+        #expect(prompt.contains("- greeter (/s/SKILL.md): Greets"))
     }
 
     // MARK: - .gitignore honoring (pi parity)

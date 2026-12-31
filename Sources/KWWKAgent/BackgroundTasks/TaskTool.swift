@@ -6,6 +6,11 @@ private let taskReadLimitRange = 1...32_768
 /// task_poll's default and longest wait; a larger request is lowered to it,
 /// not rejected, so a 600 does not cost a whole extra request.
 let taskPollMaxTimeoutSeconds = 300
+/// Shared FIFO lock lane for background-task inspection/control tools so
+/// sibling calls (e.g. `task_cancel` followed by `task_poll`, or consecutive
+/// `task_poll` calls) execute strictly in invocation order without reordering
+/// or turn-batch multiplicity checks.
+public let backgroundTaskExecutionLane = "kwwk.background_tasks"
 
 private func taskDeliveryConsumer(
     sessionId: String?,
@@ -114,6 +119,7 @@ private func makeTaskListTool(
         label: "task_list",
         description: "List queued, running, and recent background tasks.",
         parameters: parameters,
+        executionPolicy: .serial(lane: backgroundTaskExecutionLane),
         execute: { _, args, cancellation, _ in
             try cancellation?.throwIfCancelled()
             let object = try taskObject(
@@ -185,6 +191,7 @@ private func makeTaskReadTool(
         label: "task_read",
         description: "Read a byte range from a background task's output.",
         parameters: parameters,
+        executionPolicy: .serial(lane: backgroundTaskExecutionLane),
         execute: { _, args, cancellation, _ in
             try cancellation?.throwIfCancelled()
             let object = try taskObject(
@@ -246,6 +253,7 @@ private func makeTaskCancelTool(
         label: "task_cancel",
         description: "Cancel background tasks by ID.",
         parameters: parameters,
+        executionPolicy: .serial(lane: backgroundTaskExecutionLane),
         execute: { _, args, cancellation, _ in
             try cancellation?.throwIfCancelled()
             let object = try taskObject(
@@ -336,16 +344,14 @@ private func makeTaskPollTool(
         description: "Wait until any watched task finishes; pass all IDs in one call when blocked (waits up to \(taskPollMaxTimeoutSeconds)s).",
         parameters: parameters,
         interruptible: true,
-        executionPolicy: ToolExecutionPolicy(
-            concurrency: .exclusive,
-            phase: .afterOthers,
-            multiplicity: .singleInTurn(
-                rejectionMessage: "Multiple task_poll calls in one turn are rejected. Put every task ID in one task_poll call."
-            ),
-            onEarlierInterruption: .skip
-        ),
+        executionPolicy: .serial(lane: backgroundTaskExecutionLane),
         execute: { _, args, cancellation, onUpdate in
-            try cancellation?.throwIfCancelled()
+            let isSoftInterrupt: () -> Bool = {
+                cancellation?.reason == "steering" || cancellation?.reason == "sibling_interrupted"
+            }
+            if cancellation?.isCancelled == true, !isSoftInterrupt() {
+                throw CodingToolError.aborted
+            }
             let object = try taskObject(
                 args,
                 toolName: "task_poll",
@@ -429,7 +435,7 @@ private func makeTaskPollTool(
             emitPollProgress(force: true)
             while !snapshots.contains(where: { $0.status.isTerminal }) {
                 if cancellation?.isCancelled == true {
-                    if cancellation?.reason == "steering" {
+                    if isSoftInterrupt() {
                         reason = "interrupted"
                         break
                     }

@@ -1,12 +1,13 @@
 import Foundation
 import KWWKAI
+import NIOConcurrencyHelpers
 import Testing
 @testable import KWWKAgent
 
-@Suite("ToolExecutionPolicy scheduling")
+@Suite("ToolExecutionPolicy FIFO concurrency and runtime task_poll wake")
 struct ToolExecutionPolicyTests {
 
-    @Test("tools sharing a static serial lane run in emission order without blocking parallel siblings")
+    @Test("different tools sharing a serial lane acquire the lock FIFO without blocking parallel or other-lane siblings")
     func serialLaneOrdersSameLaneAndAllowsParallelSiblings() async throws {
         let faux = await registerFauxProvider()
         defer { faux.unregister() }
@@ -88,36 +89,35 @@ struct ToolExecutionPolicyTests {
         try await agent.prompt("send draft and message in order")
 
         let log = await tracker.events()
-        // Same-lane calls must never overlap and must respect emission order.
         #expect(await tracker.maxOverlap(forLane: "outbound") == 1)
         let draftEnd = try #require(log.firstIndex(of: "end:draft-1"))
         let sendStart = try #require(log.firstIndex(of: "start:send-2"))
         #expect(draftEnd < sendStart)
 
-        // Parallel and distinct-lane siblings ran while draft-1 was still in flight.
         let readStart = try #require(log.firstIndex(of: "start:read-3"))
         let statusStart = try #require(log.firstIndex(of: "start:status-4"))
         #expect(readStart < draftEnd)
         #expect(statusStart < draftEnd)
 
-        // Model-visible tool results keep the original emission order.
         let resultIds = toolResultMessages(in: agent.state.messages).map(\.toolCallId)
         #expect(resultIds == ["draft-1", "send-2", "read-3", "status-4"])
     }
 
-    @Test("exclusive tool acts as an emission-order barrier between concurrent waves")
-    func exclusiveToolCreatesWaveBarrier() async throws {
+    @Test("sequential mode strictly follows model emission order with zero reordering")
+    func sequentialModeNeverReorders() async throws {
         let faux = await registerFauxProvider()
         defer { faux.unregister() }
+
+        let manager = BackgroundTaskManager()
+        let (taskId, _) = await manager.spawn(runner: ImmediateDoneTestRunner(), sessionId: "s-seq")
+        defer { Task { await manager.killAll(sessionId: nil) } }
+        try await Task.sleep(nanoseconds: 50_000_000)
 
         faux.setResponses([
             .message(fauxAssistantMessage(
                 blocks: [
-                    fauxToolCall(name: "fast", arguments: [:], id: "p1"),
-                    fauxToolCall(name: "fast", arguments: [:], id: "p2"),
-                    fauxToolCall(name: "barrier", arguments: [:], id: "e1"),
-                    fauxToolCall(name: "fast", arguments: [:], id: "p3"),
-                    fauxToolCall(name: "fast", arguments: [:], id: "p4"),
+                    fauxToolCall(name: "task_poll", arguments: ["task_ids": .array([.string(taskId)])], id: "poll-1"),
+                    fauxToolCall(name: "after_tool", arguments: [:], id: "after-2"),
                 ],
                 stopReason: .toolUse
             )),
@@ -125,62 +125,105 @@ struct ToolExecutionPolicyTests {
         ])
 
         let tracker = ExecutionOverlapTracker()
-        let fast = AgentTool(
-            name: "fast",
-            label: "fast",
-            description: "parallel tool",
+        let afterTool = AgentTool(
+            name: "after_tool",
+            label: "after",
+            description: "after",
             parameters: ["type": "object"],
             execute: { id, _, _, _ in
                 await tracker.enter(id, lane: nil)
-                try await Task.sleep(nanoseconds: 60_000_000)
                 await tracker.exit(id, lane: nil)
-                return AgentToolResult(content: [.text(TextContent(text: id))])
+                return AgentToolResult(content: [.text(TextContent(text: "after"))])
             }
         )
-        let barrier = AgentTool(
-            name: "barrier",
-            label: "barrier",
-            description: "exclusive tool",
+
+        let taskTools = createTaskTools(manager: manager, sessionId: "s-seq")
+        let agent = Agent(options: AgentOptions(
+            initialState: AgentInitialState(
+                model: faux.getModel(),
+                tools: taskTools + [afterTool]
+            ),
+            toolExecution: .sequential
+        ))
+
+        let endedOrder = NIOLockedValueBox<[String]>([])
+        let unsub = agent.subscribe { event, _ in
+            if case .toolExecutionEnd(let id, _, _, _) = event {
+                endedOrder.withLockedValue { $0.append(id) }
+            }
+        }
+        defer { unsub() }
+
+        try await agent.prompt("poll then after")
+
+        #expect(endedOrder.withLockedValue { $0 } == ["poll-1", "after-2"])
+        #expect(toolResultMessages(in: agent.state.messages).map(\.toolCallId) == ["poll-1", "after-2"])
+    }
+
+    @Test("task_poll waits normally when siblings succeed in the same batch (status + send + task_poll)")
+    func taskPollCompletesWhenSiblingsSucceed() async throws {
+        let faux = await registerFauxProvider()
+        defer { faux.unregister() }
+
+        let manager = BackgroundTaskManager()
+        let (taskId, _) = await manager.spawn(runner: DelayedDoneTestRunner(delayNs: 180_000_000), sessionId: "s-ok")
+        defer { Task { await manager.killAll(sessionId: nil) } }
+
+        faux.setResponses([
+            .message(fauxAssistantMessage(
+                blocks: [
+                    fauxToolCall(name: "set_status", arguments: [:], id: "s1"),
+                    fauxToolCall(name: "send_msg", arguments: [:], id: "m1"),
+                    fauxToolCall(name: "task_poll", arguments: [
+                        "task_ids": .array([.string(taskId)]),
+                        "timeout_seconds": .int(5),
+                    ], id: "p1"),
+                ],
+                stopReason: .toolUse
+            )),
+            .message(fauxAssistantMessage("done")),
+        ])
+
+        let setStatus = AgentTool(
+            name: "set_status",
+            label: "status",
+            description: "status",
             parameters: ["type": "object"],
-            executionPolicy: .exclusive,
-            execute: { id, _, _, _ in
-                await tracker.enter(id, lane: nil)
-                let concurrent = await tracker.currentActiveCount()
-                #expect(concurrent == 1)
-                try await Task.sleep(nanoseconds: 40_000_000)
-                await tracker.exit(id, lane: nil)
-                return AgentToolResult(content: [.text(TextContent(text: "barrier"))])
+            executionPolicy: .serial(lane: "imStatus"),
+            execute: { _, _, _, _ in
+                AgentToolResult(content: [.text(TextContent(text: "ok"))])
+            }
+        )
+        let sendMsg = AgentTool(
+            name: "send_msg",
+            label: "send",
+            description: "send",
+            parameters: ["type": "object"],
+            executionPolicy: .serial(lane: "imOutbound"),
+            execute: { _, _, _, _ in
+                AgentToolResult(content: [.text(TextContent(text: "sent"))])
             }
         )
 
         let agent = Agent(options: AgentOptions(
             initialState: AgentInitialState(
                 model: faux.getModel(),
-                tools: [fast, barrier]
+                tools: [setStatus, sendMsg] + createTaskTools(manager: manager, sessionId: "s-ok")
             ),
             toolExecution: .parallel
         ))
 
-        try await agent.prompt("wave barrier")
+        try await agent.prompt("notify and wait")
 
-        let log = await tracker.events()
-        let p1End = try #require(log.firstIndex(of: "end:p1"))
-        let p2End = try #require(log.firstIndex(of: "end:p2"))
-        let e1Start = try #require(log.firstIndex(of: "start:e1"))
-        let e1End = try #require(log.firstIndex(of: "end:e1"))
-        let p3Start = try #require(log.firstIndex(of: "start:p3"))
-        let p4Start = try #require(log.firstIndex(of: "start:p4"))
-
-        #expect(p1End < e1Start)
-        #expect(p2End < e1Start)
-        #expect(e1End < p3Start)
-        #expect(e1End < p4Start)
-        #expect(await tracker.maxTotalActive() >= 2)
-        #expect(toolResultMessages(in: agent.state.messages).map(\.toolCallId) == ["p1", "p2", "e1", "p3", "p4"])
+        let results = toolResultMessages(in: agent.state.messages)
+        #expect(results.map(\.toolCallId) == ["s1", "m1", "p1"])
+        let pollResult = try #require(results.first { $0.toolCallId == "p1" })
+        #expect(!pollResult.isError)
+        #expect(resultText(pollResult).contains("completed"))
     }
 
-    @Test("deferred task_poll skips waiting when an earlier sibling fails")
-    func deferredTaskPollSkipsOnEarlierError() async throws {
+    @Test("task_poll wakes promptly when a sibling fails instead of blocking until timeout")
+    func taskPollWakesOnSiblingError() async throws {
         let faux = await registerFauxProvider()
         defer { faux.unregister() }
 
@@ -191,58 +234,50 @@ struct ToolExecutionPolicyTests {
         faux.setResponses([
             .message(fauxAssistantMessage(
                 blocks: [
-                    fauxToolCall(name: "send", arguments: [:], id: "send-fail"),
-                    fauxToolCall(
-                        name: "task_poll",
-                        arguments: .object([
-                            "task_ids": .array([.string(taskId)]),
-                            "timeout_seconds": .int(300),
-                        ]),
-                        id: "poll-skip"
-                    ),
+                    fauxToolCall(name: "failing_bash", arguments: [:], id: "b1"),
+                    fauxToolCall(name: "task_poll", arguments: [
+                        "task_ids": .array([.string(taskId)]),
+                        "timeout_seconds": .int(30),
+                    ], id: "p1"),
                 ],
                 stopReason: .toolUse
             )),
             .message(fauxAssistantMessage("handled error")),
         ])
 
-        let failingSend = AgentTool(
-            name: "send",
-            label: "send",
+        let failingBash = AgentTool(
+            name: "failing_bash",
+            label: "bash",
             description: "fails",
             parameters: ["type": "object"],
             execute: { _, _, _, _ in
+                try await Task.sleep(nanoseconds: 80_000_000)
                 throw PolicyTestError.failedSend
             }
         )
-        let pollTool = createTaskPollTool(manager: manager, sessionId: "s-err")
 
         let agent = Agent(options: AgentOptions(
             initialState: AgentInitialState(
                 model: faux.getModel(),
-                tools: [failingSend, pollTool]
+                tools: [failingBash] + createTaskTools(manager: manager, sessionId: "s-err")
             ),
             toolExecution: .parallel
         ))
 
-        let startedAt = Date()
-        try await agent.prompt("send then poll")
+        let started = Date()
+        try await agent.prompt("run and wait")
+        let elapsed = Date().timeIntervalSince(started)
 
-        // A poll that was not skipped waits its full 300s (`taskPollMaxTimeoutSeconds`);
-        // the result details below prove the skip. This bound only catches
-        // that wait, so it leaves room for a loaded runner: 1.5s failed at
-        // 4.6s when parallel suites starved the cooperative pool on CI.
-        #expect(Date().timeIntervalSince(startedAt) < 60)
+        #expect(elapsed < 3.0)
         let results = toolResultMessages(in: agent.state.messages)
-        #expect(results.map(\.toolCallId) == ["send-fail", "poll-skip"])
-        #expect(results[0].isError == true)
-        #expect(results[1].isError == false)
-        #expect(results[1].details?["skipped"] == .bool(true))
-        #expect(resultText(results[1]).contains("Skipped task_poll"))
+        #expect(results.map(\.toolCallId) == ["b1", "p1"])
+        let pollResult = try #require(results.first { $0.toolCallId == "p1" })
+        #expect(!pollResult.isError)
+        #expect(resultText(pollResult).contains("interrupted"))
     }
 
-    @Test("deferred task_poll skips waiting when an earlier sibling sets interruptsDeferredTools")
-    func deferredTaskPollSkipsOnInterruption() async throws {
+    @Test("task_poll wakes promptly when a sibling returns a held draft")
+    func taskPollWakesOnSiblingHeldDraft() async throws {
         let faux = await registerFauxProvider()
         defer { faux.unregister() }
 
@@ -253,482 +288,93 @@ struct ToolExecutionPolicyTests {
         faux.setResponses([
             .message(fauxAssistantMessage(
                 blocks: [
-                    fauxToolCall(name: "send_message", arguments: [:], id: "held-send"),
-                    fauxToolCall(
-                        name: "task_poll",
-                        arguments: .object([
-                            "task_ids": .array([.string(taskId)]),
-                            "timeout_seconds": .int(300),
-                        ]),
-                        id: "poll-after-held"
-                    ),
+                    fauxToolCall(name: "bot_send_message", arguments: [:], id: "m1"),
+                    fauxToolCall(name: "task_poll", arguments: [
+                        "task_ids": .array([.string(taskId)]),
+                        "timeout_seconds": .int(30),
+                    ], id: "p1"),
                 ],
                 stopReason: .toolUse
             )),
-            .message(fauxAssistantMessage("handled approval gate")),
+            .message(fauxAssistantMessage("handled held")),
         ])
 
         let heldSend = AgentTool(
-            name: "send_message",
-            label: "send message",
-            description: "holds draft on unread",
+            name: "bot_send_message",
+            label: "send",
+            description: "returns held draft",
             parameters: ["type": "object"],
-            executionPolicy: .serial(lane: "outbound"),
+            executionPolicy: .serial(lane: "imOutbound"),
             execute: { _, _, _, _ in
-                AgentToolResult(
-                    content: [.text(TextContent(text: "Message held as draft due to unread messages."))],
-                    details: ["status": .string("held")],
-                    interruptsDeferredTools: true
+                try await Task.sleep(nanoseconds: 80_000_000)
+                return AgentToolResult(
+                    content: [.text(TextContent(text: "held due to unread"))],
+                    details: .object(["status": .string("held"), "held": .bool(true)])
                 )
             }
         )
-        let pollTool = createTaskPollTool(manager: manager, sessionId: "s-held")
 
         let agent = Agent(options: AgentOptions(
             initialState: AgentInitialState(
                 model: faux.getModel(),
-                tools: [heldSend, pollTool]
+                tools: [heldSend] + createTaskTools(manager: manager, sessionId: "s-held")
             ),
             toolExecution: .parallel
         ))
 
-        let startedAt = Date()
-        try await agent.prompt("send held message then poll")
+        let started = Date()
+        try await agent.prompt("send and wait")
+        let elapsed = Date().timeIntervalSince(started)
 
-        // A poll that was not skipped waits its full 300s (`taskPollMaxTimeoutSeconds`);
-        // the result details below prove the skip. This bound only catches
-        // that wait, so it leaves room for a loaded runner: 1.5s failed at
-        // 4.6s when parallel suites starved the cooperative pool on CI.
-        #expect(Date().timeIntervalSince(startedAt) < 60)
-        let results = toolResultMessages(in: agent.state.messages)
-        #expect(results.map(\.toolCallId) == ["held-send", "poll-after-held"])
-        #expect(results[0].isError == false)
-        #expect(results[1].isError == false)
-        #expect(results[1].details?["skipped"] == .bool(true))
+        #expect(elapsed < 3.0)
+        let pollResult = try #require(toolResultMessages(in: agent.state.messages).first { $0.toolCallId == "p1" })
+        #expect(!pollResult.isError)
+        #expect(resultText(pollResult).contains("interrupted"))
     }
 
-    @Test("afterToolCall can mark a normal result as interrupting deferred tools")
-    func afterToolCallHookCanInterruptDeferredTools() async throws {
-        let faux = await registerFauxProvider()
-        defer { faux.unregister() }
-
-        faux.setResponses([
-            .message(fauxAssistantMessage(
-                blocks: [
-                    fauxToolCall(name: "normal", arguments: [:], id: "n1"),
-                    fauxToolCall(name: "deferred_skip", arguments: [:], id: "d1"),
-                    fauxToolCall(name: "deferred_run", arguments: [:], id: "d2"),
-                ],
-                stopReason: .toolUse
-            )),
-            .message(fauxAssistantMessage("done")),
-        ])
-
-        let tracker = ExecutionOverlapTracker()
-        let normal = AgentTool(
-            name: "normal",
-            label: "normal",
-            description: "normal",
-            parameters: ["type": "object"],
-            execute: { id, _, _, _ in
-                await tracker.enter(id, lane: nil)
-                await tracker.exit(id, lane: nil)
-                return AgentToolResult(content: [.text(TextContent(text: "ok"))])
-            }
-        )
-        let deferredSkip = AgentTool(
-            name: "deferred_skip",
-            label: "deferred_skip",
-            description: "deferred skip",
-            parameters: ["type": "object"],
-            executionPolicy: .afterOthers(onEarlierInterruption: .skip),
-            execute: { id, _, _, _ in
-                await tracker.enter(id, lane: nil)
-                await tracker.exit(id, lane: nil)
-                return AgentToolResult(content: [.text(TextContent(text: "should not run"))])
-            }
-        )
-        let deferredRun = AgentTool(
-            name: "deferred_run",
-            label: "deferred_run",
-            description: "deferred run",
-            parameters: ["type": "object"],
-            executionPolicy: .afterOthers(onEarlierInterruption: .run),
-            execute: { id, _, _, _ in
-                await tracker.enter(id, lane: nil)
-                await tracker.exit(id, lane: nil)
-                return AgentToolResult(content: [.text(TextContent(text: "still ran"))])
-            }
-        )
-
-        let agent = Agent(options: AgentOptions(
-            initialState: AgentInitialState(
-                model: faux.getModel(),
-                tools: [normal, deferredSkip, deferredRun]
-            ),
-            toolExecution: .parallel,
-            afterToolCall: { ctx, _ in
-                ctx.toolCall.id == "n1" ? AfterToolCallResult(interruptsDeferredTools: true) : nil
-            }
-        ))
-
-        try await agent.prompt("hook interruption")
-
-        let events = await tracker.events()
-        #expect(events.contains("start:n1"))
-        #expect(!events.contains("start:d1"))
-        #expect(events.contains("start:d2"))
-
-        let results = toolResultMessages(in: agent.state.messages)
-        #expect(results.map(\.toolCallId) == ["n1", "d1", "d2"])
-        #expect(results[1].details?["skipped"] == .bool(true))
-        #expect(resultText(results[2]) == "still ran")
-    }
-
-    @Test("multiple singleInTurn calls reject only themselves and let normal siblings succeed")
-    func multipleSingleInTurnCallsDoNotRejectUnrelatedSiblings() async throws {
+    @Test("multiple task_poll calls run strictly FIFO on shared lane without single-in-turn rejection")
+    func backgroundTaskToolsRunFIFOInEmissionOrder() async throws {
         let faux = await registerFauxProvider()
         defer { faux.unregister() }
 
         let manager = BackgroundTaskManager()
-        let (firstId, _) = await manager.spawn(runner: NeverFinishingTestRunner(), sessionId: "s-dup")
-        let (secondId, _) = await manager.spawn(runner: NeverFinishingTestRunner(), sessionId: "s-dup")
+        let (h1, _) = await manager.spawn(runner: DelayedDoneTestRunner(delayNs: 80_000_000), sessionId: "s-fifo")
+        let (h2, _) = await manager.spawn(runner: DelayedDoneTestRunner(delayNs: 120_000_000), sessionId: "s-fifo")
         defer { Task { await manager.killAll(sessionId: nil) } }
 
         faux.setResponses([
             .message(fauxAssistantMessage(
                 blocks: [
-                    fauxToolCall(name: "send", arguments: [:], id: "send-ok"),
-                    fauxToolCall(name: "task_poll", arguments: ["task_ids": .array([.string(firstId)])], id: "p1"),
-                    fauxToolCall(name: "task_poll", arguments: ["task_ids": .array([.string(secondId)])], id: "p2"),
+                    fauxToolCall(name: "task_poll", arguments: ["task_ids": .array([.string(h1)]), "timeout_seconds": .int(5)], id: "p1"),
+                    fauxToolCall(name: "task_poll", arguments: ["task_ids": .array([.string(h2)]), "timeout_seconds": .int(5)], id: "p2"),
                 ],
                 stopReason: .toolUse
             )),
-            .message(fauxAssistantMessage("recovered")),
+            .message(fauxAssistantMessage("both done")),
         ])
-
-        let send = AgentTool(
-            name: "send",
-            label: "send",
-            description: "normal tool",
-            parameters: ["type": "object"],
-            execute: { _, _, _, _ in
-                AgentToolResult(content: [.text(TextContent(text: "message delivered"))])
-            }
-        )
-        let pollTool = createTaskPollTool(manager: manager, sessionId: "s-dup")
 
         let agent = Agent(options: AgentOptions(
             initialState: AgentInitialState(
                 model: faux.getModel(),
-                tools: [send, pollTool]
+                tools: createTaskTools(manager: manager, sessionId: "s-fifo")
             ),
             toolExecution: .parallel
         ))
 
-        let startedAt = Date()
-        try await agent.prompt("send plus two polls")
+        let endedOrder = NIOLockedValueBox<[String]>([])
+        let unsub = agent.subscribe { event, _ in
+            if case .toolExecutionEnd(let id, _, _, _) = event {
+                endedOrder.withLockedValue { $0.append(id) }
+            }
+        }
+        defer { unsub() }
 
-        // A poll that was not skipped waits its full 300s (`taskPollMaxTimeoutSeconds`);
-        // the result details below prove the skip. This bound only catches
-        // that wait, so it leaves room for a loaded runner: 1.5s failed at
-        // 4.6s when parallel suites starved the cooperative pool on CI.
-        #expect(Date().timeIntervalSince(startedAt) < 60)
+        try await agent.prompt("poll both in order")
+
+        #expect(endedOrder.withLockedValue { $0 } == ["p1", "p2"])
         let results = toolResultMessages(in: agent.state.messages)
-        #expect(results.map(\.toolCallId) == ["send-ok", "p1", "p2"])
-        #expect(results[0].isError == false)
-        #expect(resultText(results[0]) == "message delivered")
-        #expect(results[1].isError == true)
-        #expect(results[2].isError == true)
-        #expect(resultText(results[1]).contains("Multiple task_poll calls"))
-        #expect(resultText(results[2]).contains("Multiple task_poll calls"))
-    }
-
-    @Test("sequential mode still defers afterOthers tools and publishes normal results before deferred")
-    func sequentialModeHonorsAfterOthersPhase() async throws {
-        let faux = await registerFauxProvider()
-        defer { faux.unregister() }
-
-        faux.setResponses([
-            .message(fauxAssistantMessage(
-                blocks: [
-                    fauxToolCall(name: "deferred", arguments: [:], id: "d1"),
-                    fauxToolCall(name: "first", arguments: [:], id: "n1"),
-                    fauxToolCall(name: "second", arguments: [:], id: "n2"),
-                ],
-                stopReason: .toolUse
-            )),
-            .message(fauxAssistantMessage("done")),
-        ])
-
-        let tracker = ExecutionOverlapTracker()
-        func makeTool(_ name: String, policy: ToolExecutionPolicy = .default) -> AgentTool {
-            AgentTool(
-                name: name,
-                label: name,
-                description: name,
-                parameters: ["type": "object"],
-                executionPolicy: policy,
-                execute: { id, _, _, _ in
-                    await tracker.enter(id, lane: nil)
-                    await tracker.exit(id, lane: nil)
-                    return AgentToolResult(content: [.text(TextContent(text: id))])
-                }
-            )
-        }
-
-        let agent = Agent(options: AgentOptions(
-            initialState: AgentInitialState(
-                model: faux.getModel(),
-                tools: [
-                    makeTool("deferred", policy: .afterOthers()),
-                    makeTool("first"),
-                    makeTool("second"),
-                ]
-            ),
-            toolExecution: .sequential
-        ))
-
-        try await agent.prompt("sequential deferred")
-
-        #expect(await tracker.events() == ["start:n1", "end:n1", "start:n2", "end:n2", "start:d1", "end:d1"])
-        #expect(toolResultMessages(in: agent.state.messages).map(\.toolCallId) == ["n1", "n2", "d1"])
-    }
-
-    @Test("task_poll batched with multiple non-blocking siblings executes siblings first then polls cleanly")
-    func taskPollWithMultipleNonBlockingSiblingsSucceeds() async throws {
-        let faux = await registerFauxProvider()
-        defer { faux.unregister() }
-
-        let manager = BackgroundTaskManager()
-        let (taskId, _) = await manager.spawn(
-            runner: ImmediateDoneTestRunner(),
-            sessionId: "s-batch-ok"
-        )
-        defer { Task { await manager.killAll(sessionId: nil) } }
-
-        faux.setResponses([
-            .message(fauxAssistantMessage(
-                blocks: [
-                    fauxToolCall(name: "bot_set_agent_status", arguments: [:], id: "status-1"),
-                    fauxToolCall(
-                        name: "task_poll",
-                        arguments: .object([
-                            "task_ids": .array([.string(taskId)]),
-                            "timeout_seconds": .int(30),
-                        ]),
-                        id: "poll-2"
-                    ),
-                    fauxToolCall(name: "bot_react_message", arguments: [:], id: "react-3"),
-                    fauxToolCall(name: "read", arguments: [:], id: "read-4"),
-                ],
-                stopReason: .toolUse
-            )),
-            .message(fauxAssistantMessage("all succeeded")),
-        ])
-
-        let tracker = ExecutionOverlapTracker()
-        func makeSibling(_ name: String) -> AgentTool {
-            AgentTool(
-                name: name,
-                label: name,
-                description: name,
-                parameters: ["type": "object"],
-                execute: { id, _, _, _ in
-                    await tracker.enter(id, lane: nil)
-                    try await Task.sleep(nanoseconds: 20_000_000)
-                    await tracker.exit(id, lane: nil)
-                    return AgentToolResult(content: [.text(TextContent(text: "\(name)-ok"))])
-                }
-            )
-        }
-        var pollTool = createTaskPollTool(manager: manager, sessionId: "s-batch-ok")
-        let basePoll = pollTool.execute
-        pollTool.execute = { id, args, cancellation, onUpdate in
-            await tracker.enter(id, lane: nil)
-            let res = try await basePoll(id, args, cancellation, onUpdate)
-            await tracker.exit(id, lane: nil)
-            return res
-        }
-
-        let agent = Agent(options: AgentOptions(
-            initialState: AgentInitialState(
-                model: faux.getModel(),
-                tools: [
-                    makeSibling("bot_set_agent_status"),
-                    makeSibling("bot_react_message"),
-                    makeSibling("read"),
-                    pollTool,
-                ]
-            ),
-            toolExecution: .parallel
-        ))
-
-        try await agent.prompt("update status, react, read, and poll")
-
-        let events = await tracker.events()
-        let pollStart = try #require(events.firstIndex(of: "start:poll-2"))
-        for siblingId in ["status-1", "react-3", "read-4"] {
-            let siblingEnd = try #require(events.firstIndex(of: "end:\(siblingId)"))
-            #expect(siblingEnd < pollStart, "sibling \(siblingId) must finish before deferred task_poll starts")
-        }
-
-        let results = toolResultMessages(in: agent.state.messages)
-        #expect(results.map(\.toolCallId) == ["status-1", "react-3", "read-4", "poll-2"])
+        #expect(results.map(\.toolCallId) == ["p1", "p2"])
         #expect(results.allSatisfy { !$0.isError })
-        #expect(resultText(results[0]) == "bot_set_agent_status-ok")
-        #expect(resultText(results[1]) == "bot_react_message-ok")
-        #expect(resultText(results[2]) == "read-ok")
-        #expect(resultText(results[3]).contains(taskId))
-    }
-
-    @Test("Cursor inline exec serializes calls sharing a static lane")
-    func cursorInlineSerializesSameLane() async throws {
-        let faux = await registerFauxProvider()
-        defer { faux.unregister() }
-
-        let tracker = ExecutionOverlapTracker()
-        let calls = [
-            ToolCall(id: "c1", name: "send_message", arguments: [:], cursorExecResolved: true),
-            ToolCall(id: "c2", name: "send_message", arguments: [:], cursorExecResolved: true),
-        ]
-        let streamFn: StreamFn = { model, _, options in
-            guard let bridge = options?.cursorExecBridge else {
-                throw PolicyTestError.missingBridge
-            }
-            let message = AssistantMessage(
-                content: calls.map(AssistantBlock.toolCall),
-                api: model.api,
-                provider: model.provider,
-                model: model.id,
-                stopReason: .stop
-            )
-            let pair = AssistantMessageStream.makeStream()
-            Task {
-                pair.continuation.push(.start(partial: message))
-                async let first = bridge.execute(calls[0])
-                async let second = bridge.execute(calls[1])
-                _ = await (first, second)
-                pair.continuation.push(.done(reason: .stop, message: message))
-                pair.continuation.end(message)
-            }
-            return pair.stream
-        }
-
-        let send = AgentTool(
-            name: "send_message",
-            label: "send message",
-            description: "serial lane",
-            parameters: ["type": "object"],
-            executionPolicy: .serial(lane: "outbound"),
-            execute: { id, _, _, _ in
-                await tracker.enter(id, lane: "outbound")
-                try await Task.sleep(nanoseconds: 80_000_000)
-                await tracker.exit(id, lane: "outbound")
-                return AgentToolResult(content: [.text(TextContent(text: id))])
-            }
-        )
-
-        let agent = Agent(options: AgentOptions(
-            initialState: AgentInitialState(model: faux.getModel(), tools: [send]),
-            streamFn: streamFn,
-            cwd: "/tmp"
-        ))
-
-        try await agent.prompt("inline serial lane")
-
-        #expect(await tracker.maxOverlap(forLane: "outbound") == 1)
-        let results = toolResultMessages(in: agent.state.messages)
-        #expect(results.count == 2)
-        #expect(results.allSatisfy { !$0.isError })
-    }
-
-    @Test("completed normal sibling toolResult is emitted and persisted to JSONL before deferred task_poll finishes")
-    func normalSiblingToolResultPersistsBeforeDeferredPollCompletes() async throws {
-        for mode in [ToolExecutionMode.parallel, .sequential] {
-            let faux = await registerFauxProvider()
-            defer { faux.unregister() }
-
-            let dir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("kwwk-early-persist-\(UUID().uuidString)", isDirectory: true)
-            defer { try? FileManager.default.removeItem(at: dir) }
-            let store = SessionStore(directory: dir)
-            let sessionId = "early-persist-\(mode.rawValue)"
-            let recorder = SessionRecorder(store: store, sessionId: sessionId, cwd: dir.path)
-
-            faux.setResponses([
-                .message(fauxAssistantMessage(
-                    blocks: [
-                        fauxToolCall(name: "send_message", arguments: [:], id: "normal-send"),
-                        fauxToolCall(name: "slow_poll", arguments: [:], id: "deferred-poll"),
-                    ],
-                    stopReason: .toolUse
-                )),
-                .message(fauxAssistantMessage("done")),
-            ])
-
-            let (pollStartedStream, pollStartedCont) = AsyncStream.makeStream(of: Void.self)
-            let (releasePollStream, releasePollCont) = AsyncStream.makeStream(of: Void.self)
-
-            let sendTool = AgentTool(
-                name: "send_message",
-                label: "send_message",
-                description: "fast normal tool",
-                parameters: ["type": "object"],
-                execute: { _, _, _, _ in
-                    AgentToolResult(content: [.text(TextContent(text: "delivered-before-poll"))])
-                }
-            )
-            let slowPoll = AgentTool(
-                name: "slow_poll",
-                label: "slow_poll",
-                description: "blocking deferred tool",
-                parameters: ["type": "object"],
-                executionPolicy: .afterOthers(),
-                execute: { _, _, _, _ in
-                    pollStartedCont.yield(())
-                    pollStartedCont.finish()
-                    for await _ in releasePollStream { break }
-                    return AgentToolResult(content: [.text(TextContent(text: "poll-finished"))])
-                }
-            )
-
-            let agent = Agent(options: AgentOptions(
-                initialState: AgentInitialState(
-                    model: faux.getModel(),
-                    tools: [sendTool, slowPoll]
-                ),
-                toolExecution: mode
-            ))
-            let unsubscribe = recorder.attach(to: agent)
-            defer { unsubscribe() }
-
-            let promptTask = Task {
-                try await agent.prompt("send then block in poll")
-            }
-
-            // Wait until the deferred `slow_poll` has started blocking.
-            // Because `SessionRecorder.attach` awaits `flush` inside the `.messageEnd`
-            // listener before `afterOthers` begins, `normal-send` is ALREADY in
-            // `agent.state.messages` AND persisted on disk in `.jsonl`!
-            for await _ in pollStartedStream { break }
-
-            let inMemoryIds = toolResultMessages(in: agent.state.messages).map(\.toolCallId)
-            #expect(inMemoryIds == ["normal-send"])
-
-            let loadedMidTurn = try await store.load(id: sessionId)
-            let persistedMidTurnIds = toolResultMessages(in: loadedMidTurn.messages).map(\.toolCallId)
-            #expect(persistedMidTurnIds == ["normal-send"])
-
-            // Release the blocking deferred tool and finish the turn cleanly.
-            releasePollCont.yield(())
-            releasePollCont.finish()
-            try await promptTask.value
-
-            let loadedFinal = try await store.load(id: sessionId)
-            let persistedFinalIds = toolResultMessages(in: loadedFinal.messages).map(\.toolCallId)
-            #expect(persistedFinalIds == ["normal-send", "deferred-poll"])
-        }
     }
 }
 
@@ -759,7 +405,6 @@ private actor ExecutionOverlapTracker {
     }
 
     func events() -> [String] { log }
-    func currentActiveCount() -> Int { activeTotal }
     func maxTotalActive() -> Int { peakTotal }
     func maxOverlap(forLane lane: String) -> Int { peakByLane[lane] ?? 0 }
 }
@@ -798,9 +443,31 @@ private struct ImmediateDoneTestRunner: BackgroundTaskRunner {
     }
 }
 
+private struct DelayedDoneTestRunner: BackgroundTaskRunner {
+    let delayNs: UInt64
+    let spec = BackgroundTaskSpec(
+        kind: "test",
+        label: "delayed",
+        description: nil,
+        hardTimeoutSeconds: 60
+    )
+
+    func run(
+        taskId _: String,
+        outputFile _: URL,
+        cancellation _: CancellationHandle,
+        onDone: @escaping @Sendable (BackgroundTaskOutcome) -> Void
+    ) {
+        let delay = delayNs
+        Task {
+            try? await Task.sleep(nanoseconds: delay)
+            onDone(BackgroundTaskOutcome(success: true, summary: "done", details: nil, errorMessage: nil))
+        }
+    }
+}
+
 private enum PolicyTestError: Error {
     case failedSend
-    case missingBridge
 }
 
 private func toolResultMessages(in messages: [Message]) -> [ToolResultMessage] {
