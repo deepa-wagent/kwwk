@@ -237,7 +237,7 @@ struct AgentInitTests {
             tools: [],
             bashEnvironment: [:]
         )).agent
-        #expect(!defaultAgent.state.systemPrompt.contains("<name>greeter</name>"))
+        #expect(!defaultAgent.state.systemPrompt.contains("- greeter:"))
 
         let configuredAgent = await makeCodingAgent(CodingAgentConfig(
             model: registration.getModel(),
@@ -246,7 +246,7 @@ struct AgentInitTests {
             skillDirectories: [skillsRoot.path],
             bashEnvironment: [:]
         )).agent
-        #expect(configuredAgent.state.systemPrompt.contains("<name>greeter</name>"))
+        #expect(configuredAgent.state.systemPrompt.contains("- greeter:"))
     }
 }
 
